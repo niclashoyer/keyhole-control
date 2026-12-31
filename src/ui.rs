@@ -30,7 +30,7 @@ const ORANGE: Color = Color::Rgb(255, 120, 70);
 const LOGO_WHITE: Color = Color::Rgb(255, 255, 255);
 const LOGO_TAIL: Color = Color::Rgb(255, 200, 150);
 const LOGO_TAIL_FADE: Color = Color::Rgb(255, 150, 90);
-const MAX_DASHBOARD_WIDTH: u16 = 100;
+const MAX_DASHBOARD_WIDTH: u16 = 110;
 const MAX_DASHBOARD_HEIGHT: u16 = 30;
 const KEYHOLE_LOGO: [&str; 6] = [
     r#"   .---------.   _  __           _           _      "#,
@@ -413,7 +413,13 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             .wrap(Wrap { trim: false }),
         rows[0],
     );
-    render_gauge(frame, rows[1], tokens_ratio, String::new());
+    render_gauge_colored(
+        frame,
+        rows[1],
+        tokens_ratio,
+        String::new(),
+        inference_gauge_color(&status.state),
+    );
     let mut remaining = vec![labeled("Requests", format_count(status.requests))];
     if let (Some(vram), Some(ram)) = (status.experts_vram, status.experts_ram) {
         remaining.push(labeled("Experts", format!("{vram} in VRAM, {ram} in RAM")));
@@ -847,6 +853,16 @@ fn centered_area(area: Rect, max_width: u16, max_height: u16) -> Rect {
     }
 }
 
+fn inference_gauge_color(state: &str) -> Color {
+    match state {
+        "Reading" => CYAN,
+        "Writing" => GREEN,
+        "Looking at pictures" => YELLOW,
+        "Offline" | "Error" => RED,
+        _ => MUTED,
+    }
+}
+
 fn render_gauge(frame: &mut Frame, area: Rect, ratio: Option<f64>, label: String) {
     let area = Rect {
         x: area.x.saturating_add(1),
@@ -864,6 +880,16 @@ fn render_gauge(frame: &mut Frame, area: Rect, ratio: Option<f64>, label: String
         Some(_) => GREEN,
         None => MUTED,
     };
+    render_gauge_colored(frame, area, ratio, label, gauge_color);
+}
+
+fn render_gauge_colored(
+    frame: &mut Frame,
+    area: Rect,
+    ratio: Option<f64>,
+    label: String,
+    gauge_color: Color,
+) {
     let ratio = ratio.unwrap_or(0.0).clamp(0.0, 1.0);
     let label = format!("{label} ");
     let label_width = label.chars().count() as u16;
@@ -1085,6 +1111,18 @@ mod tests {
             .unwrap();
         let cpu_row = rows.iter().position(|row| row.contains("CPU")).unwrap();
         assert_eq!(memory_row, cpu_row);
+    }
+
+    #[test]
+    fn inference_gauge_color_follows_the_state() {
+        assert_eq!(inference_gauge_color("Reading"), CYAN);
+        assert_eq!(inference_gauge_color("Writing"), GREEN);
+        assert_eq!(inference_gauge_color("Looking at pictures"), YELLOW);
+        assert_eq!(inference_gauge_color("Offline"), RED);
+        assert_eq!(inference_gauge_color("Error"), RED);
+        assert_eq!(inference_gauge_color("Ready"), MUTED);
+        assert_eq!(inference_gauge_color("Idle"), MUTED);
+        assert_eq!(inference_gauge_color("Starting"), MUTED);
     }
 
     #[test]
