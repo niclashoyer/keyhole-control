@@ -59,6 +59,7 @@ pub struct RequestRecord {
     pub timestamp: String,
     pub id: String,
     pub prompt_tokens: Option<u64>,
+    pub cached_percent: Option<f64>,
     pub output_tokens: Option<u64>,
     pub duration_s: Option<f64>,
     pub tok_per_sec: Option<f64>,

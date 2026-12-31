@@ -30,7 +30,7 @@ use std::{
         mpsc, Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use sysinfo::{System, MINIMUM_CPU_UPDATE_INTERVAL};
 
@@ -331,6 +331,8 @@ fn event_loop(
     let mut history = History::default();
     let mut selected_tab = ui::Tab::Overview;
     let mut log_scroll = 0;
+    let mut logo_tick = 0_u64;
+    let mut last_logo_frame = Instant::now();
 
     terminal.draw(|frame| {
         ui::draw(
@@ -341,6 +343,7 @@ fn event_loop(
                 log_lines: log_lines.as_slice(),
                 requests: log_parser.requests(),
                 log_scroll,
+                logo_tick,
             },
             selected_tab,
         )
@@ -377,6 +380,22 @@ fn event_loop(
             snapshot = next;
             history.update(&snapshot);
             should_draw = true;
+        }
+
+        let animation_interval = match snapshot.inference.state.as_str() {
+            "Reading" | "Writing" | "Looking at pictures" => Some(Duration::from_millis(100)),
+            "Ready" | "Idle" => Some(Duration::from_millis(250)),
+            _ => None,
+        };
+        if let Some(interval) = animation_interval {
+            let now = Instant::now();
+            if now.duration_since(last_logo_frame) >= interval {
+                logo_tick = logo_tick.wrapping_add(1);
+                last_logo_frame = now;
+                if selected_tab == ui::Tab::Overview {
+                    should_draw = true;
+                }
+            }
         }
 
         if event::poll(Duration::from_millis(100))? {
@@ -435,6 +454,7 @@ fn event_loop(
                         log_lines: log_lines.as_slice(),
                         requests: log_parser.requests(),
                         log_scroll,
+                        logo_tick,
                     },
                     selected_tab,
                 )

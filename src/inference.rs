@@ -28,7 +28,7 @@ impl LogPatterns {
             pictures: Regex::new(r"^now \S+: looking at (\d+) new pictures?")
                 .expect("valid pictures regex"),
             record: Regex::new(
-                r"^(\S+): (\d+) prompt tokens, (?:.*?(\d+) run in ([\d.]+) s = ([\d.]+) tok/s; )?(\d+) written in ([\d.]+) s = ([\d.]+) tok/s",
+                r"^(\S+): (\d+) prompt tokens, (?:(\d+) kept, )?(?:(\d+) run in ([\d.]+) s = ([\d.]+) tok/s; )?(\d+) written in ([\d.]+) s = ([\d.]+) tok/s",
             )
             .expect("valid request regex"),
         }
@@ -148,17 +148,29 @@ impl LogParser {
             true
         } else if let Some(captures) = patterns.record.captures(line) {
             let prompt = captures[2].parse::<u64>().ok();
+            let cached_percent = match (
+                captures
+                    .get(3)
+                    .and_then(|value| value.as_str().parse::<u64>().ok()),
+                prompt,
+            ) {
+                (Some(kept), Some(prompt)) if prompt > 0 => {
+                    Some(kept as f64 * 100.0 / prompt as f64)
+                }
+                _ => None,
+            };
             let read_tok_per_sec = captures
-                .get(5)
+                .get(6)
                 .and_then(|value| value.as_str().parse::<f64>().ok());
-            let written = captures[6].parse::<u64>().ok();
-            let tok_per_sec = captures[8].parse::<f64>().ok();
+            let written = captures[7].parse::<u64>().ok();
+            let tok_per_sec = captures[9].parse::<f64>().ok();
             requests.push(RequestRecord {
                 timestamp,
                 id: captures[1].to_string(),
                 prompt_tokens: prompt,
+                cached_percent,
                 output_tokens: written,
-                duration_s: captures[7].parse::<f64>().ok(),
+                duration_s: captures[8].parse::<f64>().ok(),
                 tok_per_sec,
             });
             if requests.len() > MAX_REQUESTS {
@@ -271,6 +283,7 @@ mod tests {
         assert_eq!(request.timestamp, "12:34:56");
         assert_eq!(request.id, "chatcmpl-1");
         assert_eq!(request.prompt_tokens, Some(100));
+        assert_eq!(request.cached_percent, Some(20.0));
         assert_eq!(request.output_tokens, Some(80));
         assert_eq!(request.duration_s, Some(2.0));
         assert_eq!(request.tok_per_sec, Some(40.0));
@@ -285,6 +298,10 @@ mod tests {
             ));
         }
         assert_eq!(parser.requests().len(), MAX_REQUESTS);
+        assert!(parser
+            .requests()
+            .iter()
+            .all(|request| request.cached_percent.is_none()));
         assert_eq!(parser.requests().first().unwrap().id, "request-1");
         assert_eq!(
             parser.requests().last().unwrap().id,

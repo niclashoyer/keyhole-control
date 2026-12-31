@@ -27,6 +27,9 @@ const GREEN: Color = Color::Rgb(158, 206, 106);
 const YELLOW: Color = Color::Rgb(224, 175, 104);
 const RED: Color = Color::Rgb(247, 118, 142);
 const ORANGE: Color = Color::Rgb(255, 120, 70);
+const LOGO_WHITE: Color = Color::Rgb(255, 255, 255);
+const LOGO_TAIL: Color = Color::Rgb(255, 200, 150);
+const LOGO_TAIL_FADE: Color = Color::Rgb(255, 150, 90);
 const MAX_DASHBOARD_WIDTH: u16 = 100;
 const MAX_DASHBOARD_HEIGHT: u16 = 30;
 const KEYHOLE_LOGO: [&str; 6] = [
@@ -92,6 +95,7 @@ pub struct TabData<'a> {
     pub log_lines: &'a [LogEntry],
     pub requests: &'a [RequestRecord],
     pub log_scroll: usize,
+    pub logo_tick: u64,
 }
 
 pub fn draw(
@@ -120,7 +124,7 @@ pub fn draw(
         .split(inner);
     draw_tab_bar(frame, rows[0], selected_tab);
     match selected_tab {
-        Tab::Overview => draw_overview(frame, rows[1], snapshot),
+        Tab::Overview => draw_overview(frame, rows[1], snapshot, data.logo_tick),
         Tab::Trends => draw_trends(frame, rows[1], history),
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
         Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
@@ -155,7 +159,7 @@ fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) {
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base_style()), area);
 }
 
-fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot, logo_tick: u64) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -177,10 +181,10 @@ fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
         .split(rows[1]);
     draw_memory(frame, bottom_columns[0], &snapshot.memory);
     draw_cpu(frame, bottom_columns[1], &snapshot.cpu);
-    draw_logo(frame, rows[3]);
+    draw_logo(frame, rows[3], &snapshot.inference.state, logo_tick);
 }
 
-fn draw_logo(frame: &mut Frame, area: Rect) {
+fn draw_logo(frame: &mut Frame, area: Rect, state: &str, tick: u64) {
     let logo_width = KEYHOLE_LOGO
         .iter()
         .map(|line| line.chars().count() as u16)
@@ -190,14 +194,77 @@ fn draw_logo(frame: &mut Frame, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(0), Constraint::Length(logo_width)])
         .split(area);
+    let highlights = logo_highlights(state, tick);
     let logo = Paragraph::new(
         KEYHOLE_LOGO
             .iter()
-            .map(|line| Line::from(*line))
+            .enumerate()
+            .map(|(row, line)| {
+                let spans = line
+                    .chars()
+                    .enumerate()
+                    .map(|(column, character)| {
+                        let color = highlights
+                            .iter()
+                            .find(|(highlight_row, highlight_column, _)| {
+                                *highlight_row == row && *highlight_column == column
+                            })
+                            .map(|(_, _, color)| *color)
+                            .unwrap_or(ORANGE);
+                        Span::styled(
+                            character.to_string(),
+                            Style::default().fg(color).bg(BACKGROUND),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Line::from(spans)
+            })
             .collect::<Vec<_>>(),
     )
     .style(Style::default().fg(ORANGE).bg(BACKGROUND));
     frame.render_widget(logo, columns[1]);
+}
+
+fn logo_highlights(state: &str, tick: u64) -> Vec<(usize, usize, Color)> {
+    let mut positions = Vec::new();
+    for (row, line) in KEYHOLE_LOGO.iter().enumerate() {
+        for (column, character) in line.chars().enumerate() {
+            if !character.is_whitespace() {
+                positions.push((row, column));
+            }
+        }
+    }
+    if positions.is_empty() {
+        return Vec::new();
+    }
+
+    let position_count = positions.len() as u64;
+    let highlight_count = position_count.min(3);
+    match state {
+        "Reading" | "Writing" | "Looking at pictures" => {
+            let head = tick % position_count;
+            let colors = [LOGO_WHITE, LOGO_TAIL, LOGO_TAIL_FADE];
+            (0..highlight_count)
+                .map(|offset| {
+                    let index = (head + position_count - offset) % position_count;
+                    let (row, column) = positions[index as usize];
+                    (row, column, colors[offset as usize])
+                })
+                .collect()
+        }
+        "Ready" | "Idle" if tick >= 12 && tick % 12 < 3 => {
+            let wave = tick / 12;
+            let start = ((wave % position_count) * 37 + 11) % position_count;
+            (0..highlight_count)
+                .map(|offset| {
+                    let index = (start + offset) % position_count;
+                    let (row, column) = positions[index as usize];
+                    (row, column, LOGO_WHITE)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
@@ -644,6 +711,10 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
             request.timestamp.clone(),
             request.id.clone(),
             format_count(request.prompt_tokens),
+            request
+                .cached_percent
+                .map(|value| format!("{value:.1}%"))
+                .unwrap_or_else(|| "n/a".into()),
             format_count(request.output_tokens),
             request
                 .duration_s
@@ -661,6 +732,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
             Constraint::Length(10),
             Constraint::Min(12),
             Constraint::Length(8),
+            Constraint::Length(9),
             Constraint::Length(8),
             Constraint::Length(10),
             Constraint::Length(8),
@@ -671,6 +743,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
             "Time (UTC)",
             "ID",
             "Prompt",
+            "Cached %",
             "Output",
             "Seconds",
             "tok/s",
@@ -955,6 +1028,7 @@ mod tests {
                 log_lines: &log_lines,
                 requests: &[],
                 log_scroll: 0,
+                logo_tick: 0,
             },
             tab,
         );
@@ -1078,6 +1152,7 @@ mod tests {
                 timestamp: String::from("12:34:56"),
                 id: String::from("chatcmpl-1"),
                 prompt_tokens: Some(100),
+                cached_percent: Some(20.0),
                 output_tokens: Some(80),
                 duration_s: Some(2.0),
                 tok_per_sec: Some(40.0),
@@ -1086,6 +1161,7 @@ mod tests {
                 timestamp: String::from("12:34:56"),
                 id: String::from("chatcmpl-2"),
                 prompt_tokens: Some(50),
+                cached_percent: None,
                 output_tokens: Some(20),
                 duration_s: Some(1.0),
                 tok_per_sec: Some(20.0),
@@ -1101,6 +1177,7 @@ mod tests {
                         log_lines: &[],
                         requests: &requests,
                         log_scroll: 0,
+                        logo_tick: 0,
                     },
                     Tab::Requests,
                 );
@@ -1115,8 +1192,10 @@ mod tests {
             .collect();
         assert!(rows.iter().any(|row| row.contains("Recent requests")));
         assert!(rows.iter().any(|row| row.contains("Time (UTC)")));
+        assert!(rows.iter().any(|row| row.contains("Cached %")));
         assert!(rows.iter().any(|row| row.contains("12:34:56")));
         assert!(rows.iter().any(|row| row.contains("chatcmpl-2")));
+        assert!(rows.iter().any(|row| row.contains("20.0%")));
         assert!(rows.iter().any(|row| row.contains("40.0")));
     }
 
@@ -1139,6 +1218,7 @@ mod tests {
                         log_lines: &[],
                         requests: &[],
                         log_scroll: 0,
+                        logo_tick: 0,
                     },
                     Tab::Trends,
                 );
@@ -1189,6 +1269,7 @@ mod tests {
                         log_lines: &[],
                         requests: &[],
                         log_scroll: 0,
+                        logo_tick: 0,
                     },
                     Tab::Overview,
                 );
@@ -1235,6 +1316,7 @@ mod tests {
                         log_lines: &[],
                         requests: &[],
                         log_scroll: 0,
+                        logo_tick: 0,
                     },
                     Tab::Overview,
                 );
@@ -1282,6 +1364,7 @@ mod tests {
                         log_lines: &[],
                         requests: &[],
                         log_scroll: 0,
+                        logo_tick: 0,
                     },
                     Tab::Overview,
                 );
@@ -1342,6 +1425,7 @@ mod tests {
                         log_lines: &lines,
                         requests: &[],
                         log_scroll: 2,
+                        logo_tick: 0,
                     },
                     Tab::Log,
                 );
@@ -1407,5 +1491,56 @@ mod tests {
         assert_eq!(spark.chars().count(), 3);
         assert!(spark.contains('▁'));
         assert!(spark.contains('█'));
+    }
+
+    #[test]
+    fn logo_highlights_are_rendered_with_comet_colors() {
+        let backend = TestBackend::new(100, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_logo(frame, Rect::new(0, 0, 100, 6), "Reading", 0))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content.iter().any(|cell| cell.fg == LOGO_WHITE));
+        assert!(buffer.content.iter().any(|cell| cell.fg == LOGO_TAIL));
+        assert!(buffer.content.iter().any(|cell| cell.fg == LOGO_TAIL_FADE));
+        assert!(buffer.content.iter().any(|cell| cell.fg == ORANGE));
+    }
+
+    #[test]
+    fn busy_logo_highlight_moves_as_a_fading_comet() {
+        let first = logo_highlights("Reading", 0);
+        let second = logo_highlights("Writing", 1);
+        assert_eq!(first.len(), 3);
+        assert_eq!(second.len(), 3);
+        assert_ne!(first, second);
+        assert_eq!(first[0].2, LOGO_WHITE);
+        assert_eq!(first[1].2, LOGO_TAIL);
+        assert_eq!(first[2].2, LOGO_TAIL_FADE);
+        assert!(!logo_highlights("Looking at pictures", 1).is_empty());
+        for &(row, column, _) in first.iter().chain(second.iter()) {
+            let character = KEYHOLE_LOGO[row].chars().nth(column).unwrap();
+            assert!(!character.is_whitespace());
+        }
+    }
+
+    #[test]
+    fn idle_logo_sparkles_as_a_three_character_wave() {
+        assert!(logo_highlights("Ready", 0).is_empty());
+        assert!(logo_highlights("Ready", 1).is_empty());
+        assert_eq!(logo_highlights("Ready", 12).len(), 3);
+        assert_eq!(logo_highlights("Ready", 13).len(), 3);
+        assert_eq!(logo_highlights("Ready", 14).len(), 3);
+        assert!(logo_highlights("Ready", 15).is_empty());
+        assert_eq!(logo_highlights("Idle", 24).len(), 3);
+        assert!(logo_highlights("Starting", 12).is_empty());
+
+        let idle = logo_highlights("Idle", 12);
+        for &(row, column, color) in idle.iter() {
+            assert_eq!(color, LOGO_WHITE);
+            let character = KEYHOLE_LOGO[row].chars().nth(column).unwrap();
+            assert!(!character.is_whitespace());
+        }
     }
 }
