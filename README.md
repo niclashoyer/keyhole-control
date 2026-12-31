@@ -1,4 +1,6 @@
-A TUI dashboard for the [Keyhole project](https://github.com/iTroy0/Keyhole).
+A TUI dashboard for the [Keyhole project](https://github.com/iTroy0/Keyhole). It currently reads the
+log output from keyhole, parses it and aggregates inference stats. Additionaly it provides system
+resource information like GPU/CPU and RAM usage.
 
 Used as a local inference vibe coded test, use at your own risk.
 
