@@ -35,7 +35,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use sysinfo::{System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -156,30 +155,26 @@ fn print_usage() {
 }
 
 struct Collector {
-    cpu_system: System,
+    cpu_reader: cpu::CpuReader,
     disk_reader: disk::DiskReader,
     gpu_reader: gpu::GpuReader,
 }
 
 impl Collector {
     fn new() -> Self {
-        let mut cpu_system = System::new();
-        cpu_system.refresh_cpu_all();
-        thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
         Self {
-            cpu_system,
+            cpu_reader: cpu::CpuReader::new(),
             disk_reader: disk::DiskReader::new(),
             gpu_reader: gpu::GpuReader::new(),
         }
     }
 
     fn collect(&mut self) -> Snapshot {
-        self.cpu_system.refresh_cpu_all();
         Snapshot {
             inference: InferenceStatus::default(),
             gpu: self.gpu_reader.read().unwrap_or_else(model::GpuStatus::unavailable),
             memory: memory::read().unwrap_or_else(model::MemoryStatus::unavailable),
-            cpu: cpu::read(&mut self.cpu_system).unwrap_or_else(model::CpuStatus::unavailable),
+            cpu: self.cpu_reader.read().unwrap_or_else(model::CpuStatus::unavailable),
             disk: self
                 .disk_reader
                 .read()

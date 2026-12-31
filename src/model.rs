@@ -178,6 +178,8 @@ pub struct CpuStatus {
     pub per_core_min_percent: Option<f64>,
     pub per_core_avg_percent: Option<f64>,
     pub per_core_max_percent: Option<f64>,
+    pub power_watts: Option<f64>,
+    pub power_limit_watts: Option<f64>,
     pub error: Option<String>,
 }
 
@@ -190,6 +192,8 @@ impl Default for CpuStatus {
             per_core_min_percent: None,
             per_core_avg_percent: None,
             per_core_max_percent: None,
+            power_watts: None,
+            power_limit_watts: None,
             error: None,
         }
     }

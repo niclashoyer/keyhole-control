@@ -220,7 +220,7 @@ fn draw_overview(
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1]);
     draw_memory(frame, bottom_columns[0], &snapshot.memory);
-    draw_cpu(frame, bottom_columns[1], &snapshot.cpu);
+    draw_cpu(frame, bottom_columns[1], &snapshot.cpu, &snapshot.gpu);
     draw_logo(frame, rows[3], &snapshot.inference.state, logo_tick);
     vec![
         (columns[0], Tab::Trends),
@@ -379,7 +379,7 @@ fn draw_hardware(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(rows[1]);
-    draw_cpu(frame, bottom[0], &snapshot.cpu);
+    draw_cpu(frame, bottom[0], &snapshot.cpu, &snapshot.gpu);
     draw_disk(frame, bottom[1], &snapshot.disk);
 }
 
@@ -665,7 +665,14 @@ fn draw_memory(frame: &mut Frame, area: Rect, memory: &MemoryStatus) {
     );
 }
 
-fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
+fn system_power_estimate(cpu: &CpuStatus, gpu: &GpuStatus) -> Option<f64> {
+    match (cpu.power_watts, gpu.power_watts) {
+        (Some(cpu), Some(gpu)) => Some(cpu + gpu),
+        _ => None,
+    }
+}
+
+fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
     let block = Block::default()
         .title("CPU")
         .borders(Borders::ALL)
@@ -676,8 +683,6 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
@@ -700,16 +705,20 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
     } else {
         "n/a".into()
     };
-    frame.render_widget(
-        Paragraph::new(labeled("Cores", cores)).style(base_style()),
-        rows[2],
-    );
-
+    let system_power = system_power_estimate(cpu, gpu);
+    let mut details = vec![
+        labeled("Cores", cores),
+        labeled(
+            "CPU power",
+            format_power(cpu.power_watts, cpu.power_limit_watts),
+        ),
+        labeled(
+            "System est. (CPU+GPU)",
+            format_power(system_power, None),
+        ),
+    ];
     if let Some(error) = &cpu.error {
-        frame.render_widget(
-            Paragraph::new(labeled("Error", error.clone())).style(base_style()),
-            rows[3],
-        );
+        details.push(labeled("Error", error.clone()));
     } else {
         let summary = match (
             cpu.per_core_min_percent,
@@ -719,15 +728,14 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
             (Some(min), Some(avg), Some(max)) => format!("{min:.0}% / {avg:.0}% / {max:.0}%"),
             _ => "n/a".into(),
         };
-        frame.render_widget(
-            Paragraph::new("Per-core min/avg/max:").style(muted_style()),
-            rows[3],
-        );
-        frame.render_widget(
-            Paragraph::new(format!("  {summary}")).style(base_style()),
-            rows[4],
-        );
+        details.push(labeled("Per-core min/avg/max", summary));
     }
+    frame.render_widget(
+        Paragraph::new(details)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        rows[2],
+    );
 }
 
 fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
@@ -1575,6 +1583,21 @@ mod tests {
         );
         assert_eq!(format_power(Some(275.0), None), "275 W");
         assert_eq!(format_power(None, Some(282.0)), "n/a / 282 W limit");
+    }
+
+    #[test]
+    fn system_power_estimate_requires_both_components() {
+        let cpu = CpuStatus {
+            power_watts: Some(100.0),
+            ..Default::default()
+        };
+        let gpu = GpuStatus {
+            power_watts: Some(250.0),
+            ..Default::default()
+        };
+        assert_eq!(system_power_estimate(&cpu, &gpu), Some(350.0));
+        assert_eq!(system_power_estimate(&CpuStatus::default(), &gpu), None);
+        assert_eq!(system_power_estimate(&cpu, &GpuStatus::default()), None);
     }
 
     #[test]
