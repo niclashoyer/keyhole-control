@@ -2,6 +2,8 @@ A TUI dashboard for the [Keyhole project](https://github.com/iTroy0/Keyhole).
 
 Used as a local inference vibe coded test, use at your own risk.
 
+![Keyhole TUI dashboard](tui-screenshot.png)
+
 ## Installation
 
 ```bash
