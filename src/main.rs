@@ -116,7 +116,7 @@ fn usage() -> &'static str {
      Example:\n\
        keyhole-dashboard --keyhole keyhole -- --model /path/to/model\n\
      \n\
-     Controls: Tab/Left/Right switch tabs, Space pauses, +/- changes polling,\n\
+     Controls: 1-5 select panes, Tab/Left/Right cycle tabs, Space pauses, +/- changes polling,\n\
      r refreshes, q or Ctrl-C quits."
 }
 
@@ -155,6 +155,68 @@ impl Collector {
     }
 }
 
+fn is_auto_selected_nano(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "nemochonk" | "nemochonknano" | "nemochonknano95ba7bpreview"
+    )
+}
+
+fn keyhole_model_code(args: &[String]) -> Option<String> {
+    let mut command = None;
+    let mut model = None;
+    let mut parse_flags = true;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if parse_flags && arg == "--" {
+            parse_flags = false;
+            index += 1;
+            continue;
+        }
+        if parse_flags && arg.starts_with('-') && arg != "-" {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            let takes_value = matches!(
+                flag,
+                "--ctx"
+                    | "--port"
+                    | "--ram-gb"
+                    | "--presence-penalty"
+                    | "--repetition-penalty"
+                    | "--models"
+                    | "--from"
+            );
+            index += if takes_value && !arg.contains('=') {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if command.is_none() {
+            command = Some(arg.as_str());
+        } else if model.is_none() {
+            model = Some(arg.clone());
+        }
+        index += 1;
+    }
+
+    if matches!(
+        command,
+        Some("serve") | Some("run") | Some("start") | Some("up")
+    ) {
+        model.filter(|name| !is_auto_selected_nano(name))
+    } else {
+        None
+    }
+}
+
 fn run_tui(config: Config) -> Result<()> {
     let (keyhole_process, log_receiver) =
         keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
@@ -170,13 +232,38 @@ fn run_tui(config: Config) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let result = event_loop(&mut terminal, &config, &terminate, log_receiver);
+    let mut log_lines = Vec::new();
+    let result = event_loop(
+        &mut terminal,
+        &config,
+        &terminate,
+        log_receiver,
+        &mut log_lines,
+    );
     drop(keyhole_process);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    result
+    let cleanup_result: Result<()> = (|| {
+        disable_raw_mode()?;
+        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        terminal.show_cursor()?;
+        Ok(())
+    })();
+    let replay_result = write_log_replay(io::stdout(), &log_lines);
+    result?;
+    cleanup_result?;
+    replay_result?;
+    Ok(())
+}
+
+fn write_log_replay(mut output: impl io::Write, lines: &[String]) -> io::Result<()> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    writeln!(output, "\nKeyhole log (buffered):")?;
+    for line in lines {
+        writeln!(output, "{line}")?;
+    }
+    output.flush()
 }
 
 fn event_loop(
@@ -184,6 +271,7 @@ fn event_loop(
     config: &Config,
     terminate: &Arc<AtomicBool>,
     log_receiver: mpsc::Receiver<String>,
+    log_lines: &mut Vec<String>,
 ) -> Result<()> {
     let worker_paused = Arc::new(AtomicBool::new(false));
     let worker_interval = Arc::new(Mutex::new(config.poll_interval));
@@ -209,8 +297,14 @@ fn event_loop(
     let mut manual_collector = Collector::new();
     let mut log_parser = LogParser::new();
     let mut log_status = InferenceStatus::default();
-    let mut log_lines: Vec<String> = Vec::new();
-    let mut snapshot = Snapshot::default();
+    if let Some(code) = keyhole_model_code(&config.keyhole.args) {
+        log_parser = log_parser.with_model_code(code.clone());
+        log_status.model = code;
+    }
+    let mut snapshot = Snapshot {
+        inference: log_status.clone(),
+        ..Snapshot::default()
+    };
     let mut history = History::default();
     let mut selected_tab = ui::Tab::Overview;
     let mut paused = false;
@@ -221,7 +315,10 @@ fn event_loop(
             frame,
             &snapshot,
             &history,
-            &log_lines,
+            ui::TabData {
+                log_lines: log_lines.as_slice(),
+                requests: log_parser.requests(),
+            },
             selected_tab,
             paused,
             current_interval,
@@ -258,10 +355,11 @@ fn event_loop(
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
                     KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
-                    KeyCode::Char('1') => selected_tab = ui::Tab::Overview,
-                    KeyCode::Char('2') => selected_tab = ui::Tab::Trends,
-                    KeyCode::Char('3') => selected_tab = ui::Tab::Hardware,
-                    KeyCode::Char('4') => selected_tab = ui::Tab::Log,
+                    KeyCode::Char(digit @ '1'..='9') => {
+                        if let Some(tab) = ui::Tab::from_digit(digit) {
+                            selected_tab = tab;
+                        }
+                    }
                     KeyCode::Char(' ') => {
                         paused = !paused;
                         worker_paused.store(paused, Ordering::Relaxed);
@@ -292,7 +390,10 @@ fn event_loop(
                     frame,
                     &snapshot,
                     &history,
-                    &log_lines,
+                    ui::TabData {
+                        log_lines: log_lines.as_slice(),
+                        requests: log_parser.requests(),
+                    },
                     selected_tab,
                     paused,
                     current_interval,
@@ -320,8 +421,12 @@ fn change_poll_interval(current: Duration, step: isize) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::change_poll_interval;
+    use super::{change_poll_interval, keyhole_model_code, write_log_replay};
     use std::time::Duration;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
 
     #[test]
     fn polling_interval_steps_through_presets() {
@@ -337,5 +442,63 @@ mod tests {
             change_poll_interval(Duration::from_secs(30), 1),
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn log_replay_preserves_buffered_lines() {
+        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let mut output = Vec::new();
+        write_log_replay(&mut output, &lines).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "\nKeyhole log (buffered):\nfirst line\nsecond line\n"
+        );
+    }
+
+    #[test]
+    fn empty_log_replay_is_silent() {
+        let mut output = Vec::new();
+        write_log_replay(&mut output, &[]).unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn extracts_explicit_keyhole_model_code() {
+        let arguments = args(&[
+            "serve",
+            "--port",
+            "9090",
+            "--faster-reading",
+            "--ctx",
+            "128k",
+            "nemochonk-gsq-iq3s",
+        ]);
+        assert_eq!(
+            keyhole_model_code(&arguments),
+            Some("nemochonk-gsq-iq3s".to_string())
+        );
+    }
+
+    #[test]
+    fn skips_flag_values_before_and_after_the_command() {
+        let arguments = args(&[
+            "--models",
+            "/tmp/models",
+            "serve",
+            "--ctx=128k",
+            "nemochonk-gsq-iq3s",
+            "--from",
+            "/tmp/other",
+        ]);
+        assert_eq!(
+            keyhole_model_code(&arguments),
+            Some("nemochonk-gsq-iq3s".to_string())
+        );
+    }
+
+    #[test]
+    fn auto_selected_nano_name_uses_the_serving_fallback() {
+        assert_eq!(keyhole_model_code(&args(&["serve", "nemochonk"])), None);
+        assert_eq!(keyhole_model_code(&args(&["serve"])), None);
     }
 }

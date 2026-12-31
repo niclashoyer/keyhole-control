@@ -12,6 +12,8 @@ pub struct InferenceStatus {
     pub state: String,
     pub model: String,
     pub tok_per_sec: Option<f64>,
+    pub read_tok_per_sec: Option<f64>,
+    pub write_tok_per_sec: Option<f64>,
     pub tokens: Option<u64>,
     pub context: Option<u64>,
     pub requests: Option<u64>,
@@ -25,6 +27,8 @@ impl Default for InferenceStatus {
             state: "Starting".into(),
             model: "-".into(),
             tok_per_sec: None,
+            read_tok_per_sec: None,
+            write_tok_per_sec: None,
             tokens: None,
             context: None,
             requests: None,
@@ -32,6 +36,15 @@ impl Default for InferenceStatus {
             error: None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequestRecord {
+    pub id: String,
+    pub prompt_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub duration_s: Option<f64>,
+    pub tok_per_sec: Option<f64>,
 }
 
 #[derive(Clone, Debug)]

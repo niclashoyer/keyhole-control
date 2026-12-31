@@ -101,10 +101,16 @@ fn read_f64(path: &Path) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
+fn read_positive_f64(path: &Path) -> Option<f64> {
+    read_f64(path).filter(|value| *value > 0.0)
+}
+
+#[cfg(target_os = "linux")]
 fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut power = read_f64(&device.join("power1_average")).map(|value| value / 1_000_000.0);
     let mut temperature = read_f64(&device.join("temp1_input")).map(|value| value / 1000.0);
-    let mut sclk_mhz = read_f64(&device.join("freq1_input")).map(|value| value / 1_000_000.0);
+    let mut sclk_mhz =
+        read_positive_f64(&device.join("freq1_input")).map(|value| value / 1_000_000.0);
     if let Ok(entries) = fs::read_dir(device.join("hwmon")) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -115,11 +121,35 @@ fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
                 temperature = read_f64(&path.join("temp1_input")).map(|value| value / 1000.0);
             }
             if sclk_mhz.is_none() {
-                sclk_mhz = read_f64(&path.join("freq1_input")).map(|value| value / 1_000_000.0);
+                sclk_mhz =
+                    read_positive_f64(&path.join("freq1_input")).map(|value| value / 1_000_000.0);
             }
         }
     }
+    if sclk_mhz.is_none() {
+        sclk_mhz = read_string(&device.join("pp_dpm_sclk"))
+            .as_deref()
+            .and_then(parse_pp_dpm_sclk);
+    }
     (power, temperature, sclk_mhz)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_pp_dpm_sclk(text: &str) -> Option<f64> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        if !line.ends_with('*') {
+            return None;
+        }
+        let (_, clock) = line.strip_suffix('*')?.split_once(':')?;
+        let clock = clock.trim();
+        let clock = clock
+            .strip_suffix("Mhz")
+            .or_else(|| clock.strip_suffix("MHz"))
+            .unwrap_or(clock)
+            .trim();
+        clock.parse::<f64>().ok().filter(|value| *value > 0.0)
+    })
 }
 
 #[cfg(windows)]
@@ -204,4 +234,22 @@ $samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn read() -> Result<GpuStatus, String> {
     Err("GPU metrics are not supported on this platform".into())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::parse_pp_dpm_sclk;
+
+    #[test]
+    fn parses_active_pp_dpm_sclk() {
+        let text = "0: 500Mhz\n1: 2759Mhz *\n2: 2175Mhz\n";
+        assert_eq!(parse_pp_dpm_sclk(text), Some(2759.0));
+    }
+
+    #[test]
+    fn ignores_inactive_and_invalid_pp_dpm_sclk() {
+        assert_eq!(parse_pp_dpm_sclk("0: 500Mhz\n"), None);
+        assert_eq!(parse_pp_dpm_sclk("1: 0Mhz *\n"), None);
+        assert_eq!(parse_pp_dpm_sclk("1: invalidMhz *\n"), None);
+    }
 }

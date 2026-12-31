@@ -1,12 +1,14 @@
 use crate::{
     history::History,
-    model::{CpuStatus, DiskStatus, GpuStatus, InferenceStatus, MemoryStatus, Snapshot},
+    model::{
+        CpuStatus, DiskStatus, GpuStatus, InferenceStatus, MemoryStatus, RequestRecord, Snapshot,
+    },
 };
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
     Frame,
 };
 use std::collections::VecDeque;
@@ -31,22 +33,34 @@ const KEYHOLE_LOGO: [&str; 6] = [
     r#" |   /___\   /  |_|\_\___| \__, |_| |_|\___/|_|\___|"#,
     r#" '----------'              |___/"#,
 ];
-const PARTIAL_BARS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+const PARTIAL_BAR: char = '╾';
 const SPARKLINE_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Overview,
     Trends,
     Hardware,
+    Requests,
     Log,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Overview, Tab::Trends, Tab::Hardware, Tab::Log];
+    const ALL: [Tab; 5] = [
+        Tab::Overview,
+        Tab::Trends,
+        Tab::Hardware,
+        Tab::Requests,
+        Tab::Log,
+    ];
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|tab| *tab == self).unwrap()
+    }
+
+    pub fn from_digit(digit: char) -> Option<Self> {
+        let index = digit.to_digit(10)?.checked_sub(1)? as usize;
+        Self::ALL.get(index).copied()
     }
 
     pub fn next(self) -> Self {
@@ -70,11 +84,16 @@ fn border_style() -> Style {
     Style::default().fg(BORDER).bg(BACKGROUND)
 }
 
+pub struct TabData<'a> {
+    pub log_lines: &'a [String],
+    pub requests: &'a [RequestRecord],
+}
+
 pub fn draw(
     frame: &mut Frame,
     snapshot: &Snapshot,
     history: &History,
-    log_lines: &[String],
+    data: TabData,
     selected_tab: Tab,
     paused: bool,
     poll_interval: std::time::Duration,
@@ -101,18 +120,19 @@ pub fn draw(
         Tab::Overview => draw_overview(frame, rows[1], snapshot),
         Tab::Trends => draw_trends(frame, rows[1], history),
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
-        Tab::Log => draw_log(frame, rows[1], log_lines),
+        Tab::Log => draw_log(frame, rows[1], data.log_lines),
+        Tab::Requests => draw_requests(frame, rows[1], data.requests),
     }
     let pause_action = if paused { "resume" } else { "pause" };
     let footer = format!(
-        "Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit",
+        "1-5 panes  Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit",
         poll_interval.as_secs_f64()
     );
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
 }
 
 fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) {
-    let titles = ["Overview", "Trends", "Hardware", "Log"];
+    let titles = ["Overview", "Trends", "Hardware", "Requests", "Log"];
     let mut spans = Vec::new();
     for (index, title) in titles.iter().enumerate() {
         if index > 0 {
@@ -184,8 +204,9 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
         .border_style(border_style());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let metrics: [(&str, &VecDeque<f64>, &str, Color); 6] = [
-        ("Decode tok/s", &history.tok_s, "tok/s", GREEN),
+    let metrics: [(&str, &VecDeque<f64>, &str, Color); 7] = [
+        ("Read tok/s", &history.read_tok_s, "tok/s", CYAN),
+        ("Decode/write tok/s", &history.write_tok_s, "tok/s", GREEN),
         ("GPU load", &history.gpu_util, "%", CYAN),
         ("GPU temperature", &history.gpu_temp, "C", ORANGE),
         ("GPU power", &history.gpu_power, "W", YELLOW),
@@ -260,7 +281,15 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
     } else {
         Style::default().fg(CYAN).bg(BACKGROUND)
     };
-    let mut lines = vec![
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+    let lines = vec![
         Line::from(vec![
             Span::styled("State: ".to_string(), muted_style()),
             Span::styled(status.state.clone(), state_style),
@@ -275,17 +304,28 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
                 format_count(status.context)
             ),
         ),
-        labeled("Requests", format_count(status.requests)),
-        labeled("Detail", status.detail.clone()),
     ];
-    if let Some(error) = &status.error {
-        lines.push(labeled("Error", error.clone()));
-    }
     frame.render_widget(
         Paragraph::new(lines)
             .style(base_style())
             .wrap(Wrap { trim: false }),
-        inner,
+        rows[0],
+    );
+    render_gauge(
+        frame,
+        rows[1],
+        memory_ratio(status.tokens, status.context),
+        String::new(),
+    );
+    let mut remaining = vec![labeled("Requests", format_count(status.requests))];
+    if let Some(error) = &status.error {
+        remaining.push(labeled("Error", error.clone()));
+    }
+    frame.render_widget(
+        Paragraph::new(remaining)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        rows[2],
     );
 }
 
@@ -546,6 +586,61 @@ fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
     );
 }
 
+fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
+    let block = Block::default()
+        .title(format!("Recent requests ({})", requests.len()))
+        .borders(Borders::ALL)
+        .style(base_style())
+        .border_style(border_style());
+    if requests.is_empty() {
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        frame.render_widget(
+            Paragraph::new("No completed requests yet").style(muted_style()),
+            inner,
+        );
+        return;
+    }
+
+    let rows = requests.iter().rev().map(|request| {
+        Row::new(vec![
+            request.id.clone(),
+            format_count(request.prompt_tokens),
+            format_count(request.output_tokens),
+            request
+                .duration_s
+                .map(|value| format!("{value:.1}s"))
+                .unwrap_or_else(|| "n/a".into()),
+            request
+                .tok_per_sec
+                .map(|value| format!("{value:.1}"))
+                .unwrap_or_else(|| "n/a".into()),
+        ])
+    });
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Min(12),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(8),
+        ],
+    )
+    .header(
+        Row::new(vec!["ID", "Prompt", "Output", "Seconds", "tok/s"]).style(
+            Style::default()
+                .fg(ORANGE)
+                .bg(BACKGROUND)
+                .add_modifier(Modifier::BOLD),
+        ),
+    )
+    .block(block)
+    .column_spacing(2)
+    .style(base_style());
+    frame.render_widget(table, area);
+}
+
 fn draw_log(frame: &mut Frame, area: Rect, lines: &[String]) {
     let block = Block::default()
         .title("Keyhole log")
@@ -612,30 +707,24 @@ fn render_gauge(frame: &mut Frame, area: Rect, ratio: Option<f64>, label: String
         let exact = bar_width as f64 * ratio;
         let filled_width = (exact.floor() as u16).min(bar_width);
         let fraction = exact - filled_width as f64;
-        let partial_index = (fraction * 8.0).round() as usize;
-        let has_partial = filled_width < bar_width && partial_index > 0;
-        let partial = if has_partial {
-            Some(PARTIAL_BARS[partial_index.min(7)])
-        } else {
-            None
-        };
+        let has_partial = filled_width < bar_width && fraction > 0.0;
         let used_width = filled_width + has_partial as u16;
-        spans.push(Span::styled("[", muted_style()));
+        spans.push(Span::styled(" ", muted_style()));
         spans.push(Span::styled(
-            "█".repeat(filled_width as usize),
+            "━".repeat(filled_width as usize),
             Style::default().fg(gauge_color).bg(BACKGROUND),
         ));
-        if let Some(partial) = partial {
+        if has_partial {
             spans.push(Span::styled(
-                partial.to_string(),
+                PARTIAL_BAR.to_string(),
                 Style::default().fg(gauge_color).bg(BACKGROUND),
             ));
         }
         spans.push(Span::styled(
-            "░".repeat((bar_width - used_width) as usize),
+            "─".repeat((bar_width - used_width) as usize),
             muted_style(),
         ));
-        spans.push(Span::styled("]", muted_style()));
+        spans.push(Span::styled(" ", muted_style()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base_style()), area);
 }
@@ -737,7 +826,10 @@ mod tests {
             frame,
             &Snapshot::default(),
             &History::default(),
-            lines,
+            TabData {
+                log_lines: lines,
+                requests: &[],
+            },
             tab,
             false,
             Duration::from_secs(2),
@@ -745,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn gauge_uses_distinct_utf8_glyphs_and_side_padding() {
+    fn gauge_uses_line_glyphs_and_space_padding() {
         let backend = TestBackend::new(30, 1);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
@@ -761,8 +853,13 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         let symbols: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(symbols.contains('█'), "missing filled glyph: {symbols:?}");
-        assert!(symbols.contains('░'), "missing unfilled glyph: {symbols:?}");
+        assert!(symbols.contains('━'), "missing filled glyph: {symbols:?}");
+        assert!(symbols.contains('─'), "missing unfilled glyph: {symbols:?}");
+        assert!(
+            symbols.contains('╾'),
+            "missing transition glyph: {symbols:?}"
+        );
+        assert!(!symbols.contains('[') && !symbols.contains(']'));
         assert_eq!(buffer.content[0].symbol(), " ");
         assert_eq!(buffer.content[29].symbol(), " ");
     }
@@ -834,6 +931,156 @@ mod tests {
             .collect();
         assert!(rows.iter().any(|row| row.contains("Keyhole log")));
         assert!(rows.iter().any(|row| row.contains("written 80 in 2 s")));
+    }
+
+    #[test]
+    fn digits_select_all_panes() {
+        assert_eq!(Tab::from_digit('1'), Some(Tab::Overview));
+        assert_eq!(Tab::from_digit('2'), Some(Tab::Trends));
+        assert_eq!(Tab::from_digit('3'), Some(Tab::Hardware));
+        assert_eq!(Tab::from_digit('4'), Some(Tab::Requests));
+        assert_eq!(Tab::from_digit('5'), Some(Tab::Log));
+        assert_eq!(Tab::from_digit('0'), None);
+        assert_eq!(Tab::from_digit('6'), None);
+    }
+
+    #[test]
+    fn requests_tab_shows_recent_request_metrics() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let requests = vec![
+            RequestRecord {
+                id: String::from("chatcmpl-1"),
+                prompt_tokens: Some(100),
+                output_tokens: Some(80),
+                duration_s: Some(2.0),
+                tok_per_sec: Some(40.0),
+            },
+            RequestRecord {
+                id: String::from("chatcmpl-2"),
+                prompt_tokens: Some(50),
+                output_tokens: Some(20),
+                duration_s: Some(1.0),
+                tok_per_sec: Some(20.0),
+            },
+        ];
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &Snapshot::default(),
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &requests,
+                    },
+                    Tab::Requests,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("Recent requests")));
+        assert!(rows.iter().any(|row| row.contains("chatcmpl-2")));
+        assert!(rows.iter().any(|row| row.contains("40.0")));
+    }
+
+    #[test]
+    fn trends_shows_separate_read_and_write_rates() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let history = History {
+            read_tok_s: VecDeque::from([120.0]),
+            write_tok_s: VecDeque::from([40.0]),
+            ..History::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &Snapshot::default(),
+                    &history,
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                    },
+                    Tab::Trends,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Read tok/s: 120.0 tok/s")));
+        assert!(rows
+            .iter()
+            .any(|row| row.contains("Decode/write tok/s: 40.0 tok/s")));
+        let tab_row = rows
+            .iter()
+            .find(|row| row.contains("Overview") && row.contains("Trends"))
+            .unwrap();
+        assert!(tab_row.find("Requests").unwrap() < tab_row.find("Log").unwrap());
+    }
+
+    #[test]
+    fn overview_shows_gauge_under_tokens() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let snapshot = Snapshot {
+            inference: InferenceStatus {
+                tokens: Some(50),
+                context: Some(100),
+                ..InferenceStatus::default()
+            },
+            ..Snapshot::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &snapshot,
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                    },
+                    Tab::Overview,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let tokens_row = rows
+            .iter()
+            .position(|row| row.contains("Tokens / context: 50 / 100"))
+            .unwrap();
+        let gauge_row = &rows[tokens_row + 1];
+        assert!(!gauge_row.contains("Loading"));
+        assert!(gauge_row.contains('━'));
+        assert!(gauge_row.contains('─'));
+        assert!(rows[tokens_row + 2].contains("Requests"));
     }
 
     #[test]
