@@ -389,14 +389,31 @@ fn event_loop(
                     }
                     should_draw = true;
                 }
-                Event::Mouse(mouse) => {
-                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
                         if let Some(tab) = ui::tab_at(&click_regions, mouse.column, mouse.row) {
                             selected_tab = tab;
                             should_draw = true;
                         }
                     }
-                }
+                    MouseEventKind::ScrollUp if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_add(1),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                        should_draw = true;
+                    }
+                    MouseEventKind::ScrollDown if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_sub(1),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                        should_draw = true;
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
