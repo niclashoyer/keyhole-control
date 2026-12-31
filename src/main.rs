@@ -1,19 +1,23 @@
 mod cpu;
+mod disk;
 mod gpu;
+mod history;
 mod inference;
 mod keyhole;
 mod memory;
 mod model;
 mod ui;
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use crossterm::{
     event::{self, Event, KeyCode, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use history::History;
+use inference::LogParser;
 use keyhole::LaunchConfig;
-use model::Snapshot;
+use model::{InferenceStatus, Snapshot};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -23,202 +27,141 @@ use std::{
     env, io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::Duration,
 };
 use sysinfo::{System, MINIMUM_CPU_UPDATE_INTERVAL};
 
-const DEFAULT_HOST: &str = "127.0.0.1";
-const DEFAULT_PORT: u16 = 8080;
+const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_LOG_LINES: usize = 200;
+const POLL_INTERVALS: [f64; 6] = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
 
 #[derive(Clone)]
 struct Config {
-    status_url: String,
     poll_interval: Duration,
-    once: bool,
-    keyhole: Option<LaunchConfig>,
+    keyhole: LaunchConfig,
 }
 
 fn main() -> Result<()> {
-    let config = parse_args()?;
-    if config.once {
-        let mut collector = Collector::new(config.status_url.clone());
-        let snapshot = collector.collect();
-        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+    let Some(config) = parse_args()? else {
         return Ok(());
-    }
+    };
     run_tui(config)
 }
 
-fn parse_args() -> Result<Config> {
-    let mut status_url = None;
-    let mut host = None;
-    let mut port = None;
-    let mut poll_interval = Duration::from_secs(1);
-    let mut once = false;
+fn parse_args() -> Result<Option<Config>> {
+    let mut poll_interval = DEFAULT_POLL_INTERVAL;
     let mut keyhole_executable = None;
     let mut keyhole_args = Vec::new();
     let mut args = env::args().skip(1);
+
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--status-url" => {
-                status_url = Some(
+            "--keyhole" => {
+                keyhole_executable = Some(
                     args.next()
-                        .ok_or_else(|| anyhow::anyhow!("--status-url needs a URL"))?,
+                        .ok_or_else(|| anyhow!("--keyhole requires an executable"))?,
                 );
-            }
-            "--host" => {
-                host = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("--host needs a hostname"))?,
-                );
-            }
-            "--port" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| anyhow::anyhow!("--port needs a port number"))?;
-                let parsed = value
-                    .parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("invalid port: {value}"))?;
-                if parsed == 0 {
-                    bail!("port must be between 1 and 65535");
-                }
-                port = Some(parsed);
             }
             "--poll-interval" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow::anyhow!("--poll-interval needs seconds"))?;
+                    .ok_or_else(|| anyhow!("--poll-interval requires seconds"))?;
                 let seconds = value
                     .parse::<f64>()
-                    .map_err(|_| anyhow::anyhow!("invalid poll interval: {value}"))?;
-                if !seconds.is_finite() || seconds <= 0.0 {
-                    bail!("poll interval must be greater than zero");
+                    .map_err(|_| anyhow!("Invalid poll interval: {value}"))?;
+                if seconds <= 0.0 || !seconds.is_finite() {
+                    bail!("Poll interval must be a positive number");
                 }
                 poll_interval = Duration::from_secs_f64(seconds);
             }
-            "--once" => once = true,
-            "--keyhole" => {
-                keyhole_executable = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow::anyhow!("--keyhole needs an executable"))?,
-                );
-            }
             "--" => {
                 if keyhole_executable.is_none() {
-                    bail!("-- must follow --keyhole");
+                    bail!("--keyhole EXECUTABLE is required before --");
                 }
                 keyhole_args.extend(args);
                 break;
             }
             "-h" | "--help" => {
                 print_usage();
-                std::process::exit(0);
+                return Ok(None);
             }
-            _ => bail!("unknown argument: {arg}"),
+            _ => bail!("Unknown argument: {arg}\n\n{}", usage()),
         }
     }
 
-    if status_url.is_some() && (host.is_some() || port.is_some()) {
-        bail!("--status-url cannot be combined with --host or --port");
-    }
-    if host.as_ref().is_some_and(|value| value.trim().is_empty()) {
-        bail!("--host cannot be empty");
-    }
-    if keyhole_executable
-        .as_ref()
-        .is_some_and(|value| value.trim().is_empty())
-    {
-        bail!("--keyhole cannot be empty");
-    }
-    if once && keyhole_executable.is_some() {
-        bail!("--once cannot be combined with --keyhole");
-    }
-    let status_url = match status_url {
-        Some(url) => url,
-        None => status_url_from_host_port(
-            host.as_deref().unwrap_or(DEFAULT_HOST),
-            port.unwrap_or(DEFAULT_PORT),
-        ),
+    let executable = match keyhole_executable {
+        Some(executable) => executable,
+        None => bail!("--keyhole EXECUTABLE is required\n\n{}", usage()),
     };
-    Ok(Config {
-        status_url,
+    Ok(Some(Config {
         poll_interval,
-        once,
-        keyhole: keyhole_executable.map(|executable| LaunchConfig {
+        keyhole: LaunchConfig {
             executable,
             args: keyhole_args,
-        }),
-    })
+        },
+    }))
 }
 
-fn status_url_from_host_port(host: &str, port: u16) -> String {
-    let host = host.trim().trim_end_matches('/');
-    let (scheme, host) = if let Some(host) = host.strip_prefix("https://") {
-        ("https", host)
-    } else if let Some(host) = host.strip_prefix("http://") {
-        ("http", host)
-    } else {
-        ("http", host)
-    };
-    format!("{scheme}://{host}:{port}/health")
+fn usage() -> &'static str {
+    "Usage: keyhole-dashboard --keyhole EXECUTABLE -- [Keyhole args...]\n\
+     \n\
+     Options:\n\
+       --keyhole EXECUTABLE  Launch Keyhole and parse its CLI output (required)\n\
+       --poll-interval SECS  Hardware refresh interval (default: 2)\n\
+       -h, --help            Show this help\n\
+     \n\
+     Example:\n\
+       keyhole-dashboard --keyhole keyhole -- --model /path/to/model\n\
+     \n\
+     Controls: Tab/Left/Right switch tabs, Space pauses, +/- changes polling,\n\
+     r refreshes, q or Ctrl-C quits."
 }
 
 fn print_usage() {
-    println!(
-        "keyhole-dashboard [OPTIONS]\n\n\
-         --status-url URL       Full status endpoint; conflicts with --host/--port\n\
-         --host HOST            Hostname for host/port mode [default: {DEFAULT_HOST}]\n\
-         --port PORT            Port for host/port mode [default: {DEFAULT_PORT}]\n\
-         --poll-interval SECS   Refresh interval [default: 1]\n\
-         --once                 Print one snapshot as JSON and exit\n\
-         --keyhole EXE          Launch Keyhole and capture its log; pass its args after --\n\
-         -h, --help             Show this help\n\n\
-         Default status URL: http://{DEFAULT_HOST}:{DEFAULT_PORT}/health\n\n\
-         Example: keyhole-dashboard --port 9090 --keyhole /path/keyhole-cli -- serve --port 9090 MODEL"
-    );
+    println!("{}", usage());
 }
 
 struct Collector {
-    status_url: String,
     cpu_system: System,
+    disk_reader: disk::DiskReader,
 }
 
 impl Collector {
-    fn new(status_url: String) -> Self {
-        let cpu_system = System::new_all();
+    fn new() -> Self {
+        let mut cpu_system = System::new();
+        cpu_system.refresh_cpu_all();
         thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
         Self {
-            status_url,
             cpu_system,
+            disk_reader: disk::DiskReader::new(),
         }
     }
 
     fn collect(&mut self) -> Snapshot {
+        self.cpu_system.refresh_cpu_all();
         Snapshot {
-            inference: inference::poll(&self.status_url)
-                .unwrap_or_else(model::InferenceStatus::offline),
+            inference: InferenceStatus::default(),
             gpu: gpu::read().unwrap_or_else(model::GpuStatus::unavailable),
             memory: memory::read().unwrap_or_else(model::MemoryStatus::unavailable),
             cpu: cpu::read(&mut self.cpu_system).unwrap_or_else(model::CpuStatus::unavailable),
+            disk: self
+                .disk_reader
+                .read()
+                .unwrap_or_else(model::DiskStatus::unavailable),
         }
     }
 }
 
 fn run_tui(config: Config) -> Result<()> {
-    let (keyhole_process, log_receiver) = match &config.keyhole {
-        Some(launch) => {
-            let (process, receiver) =
-                keyhole::spawn(launch).map_err(|error| anyhow::anyhow!(error))?;
-            (Some(process), Some(receiver))
-        }
-        None => (None, None),
-    };
+    let (keyhole_process, log_receiver) =
+        keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
+
     let terminate = Arc::new(AtomicBool::new(false));
-    flag::register(SIGTERM, Arc::clone(&terminate))?;
     flag::register(SIGINT, Arc::clone(&terminate))?;
+    flag::register(SIGTERM, Arc::clone(&terminate))?;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -226,8 +169,10 @@ fn run_tui(config: Config) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
+
     let result = event_loop(&mut terminal, &config, &terminate, log_receiver);
     drop(keyhole_process);
+
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -237,86 +182,160 @@ fn run_tui(config: Config) -> Result<()> {
 fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &Config,
-    terminate: &AtomicBool,
-    log_receiver: Option<mpsc::Receiver<String>>,
+    terminate: &Arc<AtomicBool>,
+    log_receiver: mpsc::Receiver<String>,
 ) -> Result<()> {
+    let worker_paused = Arc::new(AtomicBool::new(false));
+    let worker_interval = Arc::new(Mutex::new(config.poll_interval));
+    let worker_paused_for_thread = Arc::clone(&worker_paused);
+    let worker_interval_for_thread = Arc::clone(&worker_interval);
+    let worker_terminate = Arc::clone(terminate);
     let (sender, receiver) = mpsc::channel();
-    let worker_config = config.clone();
+
     thread::spawn(move || {
-        let mut collector = Collector::new(worker_config.status_url.clone());
-        loop {
-            let snapshot = collector.collect();
-            if sender.send(snapshot).is_err() {
-                break;
+        let mut collector = Collector::new();
+        while !worker_terminate.load(Ordering::Relaxed) {
+            if !worker_paused_for_thread.load(Ordering::Relaxed) {
+                let snapshot = collector.collect();
+                if sender.send(snapshot).is_err() {
+                    break;
+                }
             }
-            thread::sleep(worker_config.poll_interval);
+            let interval = *worker_interval_for_thread.lock().unwrap();
+            thread::sleep(interval);
         }
     });
 
+    let mut manual_collector = Collector::new();
+    let mut log_parser = LogParser::new();
+    let mut log_status = InferenceStatus::default();
+    let mut log_lines: Vec<String> = Vec::new();
     let mut snapshot = Snapshot::default();
-    let mut manual_collector = Collector::new(config.status_url.clone());
-    let mut log_parser = inference::LogParser::new();
-    let mut log_lines = log_receiver.as_ref().map(|_| Vec::new());
-    let mut log_status = None;
+    let mut history = History::default();
+    let mut selected_tab = ui::Tab::Overview;
+    let mut paused = false;
+    let mut current_interval = config.poll_interval;
+
+    terminal.draw(|frame| {
+        ui::draw(
+            frame,
+            &snapshot,
+            &history,
+            &log_lines,
+            selected_tab,
+            paused,
+            current_interval,
+        )
+    })?;
+
     while !terminate.load(Ordering::Relaxed) {
-        if let Some(log_receiver) = &log_receiver {
-            while let Ok(line) = log_receiver.try_recv() {
-                if let Some(lines) = &mut log_lines {
-                    lines.push(line.clone());
-                    if lines.len() > 200 {
-                        let excess = lines.len() - 200;
-                        lines.drain(..excess);
-                    }
-                }
-                if let Some(status) = log_parser.push(&line) {
-                    log_status = Some(status.clone());
-                    snapshot.inference = status;
-                }
+        let mut should_draw = false;
+
+        while let Ok(line) = log_receiver.try_recv() {
+            if log_lines.len() >= MAX_LOG_LINES {
+                log_lines.remove(0);
             }
+            log_lines.push(line.clone());
+            if let Some(status) = log_parser.push(&line) {
+                log_status = status.clone();
+                snapshot.inference = status;
+                history.update(&snapshot);
+            }
+            should_draw = true;
         }
+
         while let Ok(mut next) = receiver.try_recv() {
-            if let Some(status) = &log_status {
-                next.inference = status.clone();
-            }
+            next.inference = log_status.clone();
             snapshot = next;
+            history.update(&snapshot);
+            should_draw = true;
         }
-        terminal
-            .draw(|frame| ui::draw(frame, &snapshot, &config.status_url, log_lines.as_deref()))?;
-        if event::poll(Duration::from_millis(200))? {
+
+        if event::poll(Duration::from_millis(100))? {
             if let Event::Key(key) = event::read()? {
                 match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        break;
+                    KeyCode::Char('q') => break,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
+                    KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
+                    KeyCode::Char('1') => selected_tab = ui::Tab::Overview,
+                    KeyCode::Char('2') => selected_tab = ui::Tab::Trends,
+                    KeyCode::Char('3') => selected_tab = ui::Tab::Hardware,
+                    KeyCode::Char('4') => selected_tab = ui::Tab::Log,
+                    KeyCode::Char(' ') => {
+                        paused = !paused;
+                        worker_paused.store(paused, Ordering::Relaxed);
                     }
-                    KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => break,
-                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                    KeyCode::Char('+') | KeyCode::Char('=') => {
+                        current_interval = change_poll_interval(current_interval, -1);
+                        *worker_interval.lock().unwrap() = current_interval;
+                    }
+                    KeyCode::Char('-') => {
+                        current_interval = change_poll_interval(current_interval, 1);
+                        *worker_interval.lock().unwrap() = current_interval;
+                    }
+                    KeyCode::Char('r') => {
                         let mut next = manual_collector.collect();
-                        if let Some(status) = &log_status {
-                            next.inference = status.clone();
-                        }
+                        next.inference = log_status.clone();
                         snapshot = next;
+                        history.update(&snapshot);
                     }
                     _ => {}
                 }
+                should_draw = true;
             }
+        }
+
+        if should_draw {
+            terminal.draw(|frame| {
+                ui::draw(
+                    frame,
+                    &snapshot,
+                    &history,
+                    &log_lines,
+                    selected_tab,
+                    paused,
+                    current_interval,
+                )
+            })?;
         }
     }
     Ok(())
 }
 
+fn change_poll_interval(current: Duration, step: isize) -> Duration {
+    let seconds = current.as_secs_f64();
+    let mut nearest = 0;
+    let mut distance = f64::INFINITY;
+    for (index, value) in POLL_INTERVALS.iter().enumerate() {
+        let candidate = (value - seconds).abs();
+        if candidate < distance {
+            nearest = index;
+            distance = candidate;
+        }
+    }
+    let next = (nearest as isize + step).clamp(0, POLL_INTERVALS.len() as isize - 1) as usize;
+    Duration::from_secs_f64(POLL_INTERVALS[next])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::status_url_from_host_port;
+    use super::change_poll_interval;
+    use std::time::Duration;
 
     #[test]
-    fn builds_status_url_from_host_and_port() {
+    fn polling_interval_steps_through_presets() {
         assert_eq!(
-            status_url_from_host_port("192.168.1.20", 8081),
-            "http://192.168.1.20:8081/health"
+            change_poll_interval(Duration::from_secs(2), 1),
+            Duration::from_secs(5)
         );
         assert_eq!(
-            status_url_from_host_port("https://keyhole.local/", 8443),
-            "https://keyhole.local:8443/health"
+            change_poll_interval(Duration::from_secs(2), -1),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            change_poll_interval(Duration::from_secs(30), 1),
+            Duration::from_secs(30)
         );
     }
 }

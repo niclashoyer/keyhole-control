@@ -22,8 +22,11 @@ pub fn read() -> Result<GpuStatus, String> {
         if read_string(&device.join("vendor")).as_deref() != Some("0x1002") {
             continue;
         }
-        if device.join("mem_info_vram_used").exists() && device.join("mem_info_vram_total").exists()
-        {
+        let has_vram = device.join("mem_info_vram_used").exists()
+            && device.join("mem_info_vram_total").exists();
+        let has_gtt =
+            device.join("mem_info_gtt_used").exists() && device.join("mem_info_gtt_total").exists();
+        if has_vram || has_gtt {
             let device_id = read_string(&device.join("device")).unwrap_or_default();
             devices.push((device_id, device));
         }
@@ -35,7 +38,7 @@ pub fn read() -> Result<GpuStatus, String> {
         .or_else(|| devices.first())
         .cloned();
     let Some((device_id, device)) = selected else {
-        return Err("No AMD GPU with VRAM sysfs metrics found".into());
+        return Err("No AMD GPU with memory sysfs metrics found".into());
     };
 
     let name = if device_id.eq_ignore_ascii_case("0x744c") {
@@ -45,10 +48,14 @@ pub fn read() -> Result<GpuStatus, String> {
     };
     let vram_used = read_u64(&device.join("mem_info_vram_used"));
     let vram_total = read_u64(&device.join("mem_info_vram_total"));
+    let gtt_used = read_u64(&device.join("mem_info_gtt_used"));
+    let gtt_total = read_u64(&device.join("mem_info_gtt_total"));
     let busy_percent = read_f64(&device.join("gpu_busy_percent"));
-    let (power_watts, temperature_c) = hwmon_metrics(&device);
-    let error = if vram_used.is_none() || vram_total.is_none() {
-        Some("VRAM metrics unavailable".into())
+    let (power_watts, temperature_c, sclk_mhz) = hwmon_metrics(&device);
+    let link_speed = read_string(&device.join("link_speed"));
+    let link_width = read_u64(&device.join("link_width"));
+    let error = if vram_used.is_none() && gtt_used.is_none() {
+        Some("GPU memory metrics unavailable".into())
     } else {
         None
     };
@@ -56,9 +63,14 @@ pub fn read() -> Result<GpuStatus, String> {
         name,
         vram_used,
         vram_total,
+        gtt_used,
+        gtt_total,
         busy_percent,
         power_watts,
         temperature_c,
+        sclk_mhz,
+        link_speed,
+        link_width,
         error,
     })
 }
@@ -89,9 +101,10 @@ fn read_f64(path: &Path) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
-fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>) {
+fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
     let mut power = read_f64(&device.join("power1_average")).map(|value| value / 1_000_000.0);
     let mut temperature = read_f64(&device.join("temp1_input")).map(|value| value / 1000.0);
+    let mut sclk_mhz = read_f64(&device.join("freq1_input")).map(|value| value / 1_000_000.0);
     if let Ok(entries) = fs::read_dir(device.join("hwmon")) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -101,9 +114,12 @@ fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>) {
             if temperature.is_none() {
                 temperature = read_f64(&path.join("temp1_input")).map(|value| value / 1000.0);
             }
+            if sclk_mhz.is_none() {
+                sclk_mhz = read_f64(&path.join("freq1_input")).map(|value| value / 1_000_000.0);
+            }
         }
     }
-    (power, temperature)
+    (power, temperature, sclk_mhz)
 }
 
 #[cfg(windows)]
@@ -173,9 +189,14 @@ $samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU
         name,
         vram_used: used,
         vram_total: total,
+        gtt_used: None,
+        gtt_total: None,
         busy_percent: busy.map(|value| value.clamp(0.0, 100.0)),
         power_watts: None,
         temperature_c: None,
+        sclk_mhz: None,
+        link_speed: None,
+        link_width: None,
         error,
     })
 }

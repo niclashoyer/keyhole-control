@@ -1,11 +1,15 @@
-use crate::model::{CpuStatus, GpuStatus, InferenceStatus, MemoryStatus, Snapshot};
+use crate::{
+    history::History,
+    model::{CpuStatus, DiskStatus, GpuStatus, InferenceStatus, MemoryStatus, Snapshot},
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
     Frame,
 };
+use std::collections::VecDeque;
 
 // Tokyo Night-inspired palette.
 const BACKGROUND: Color = Color::Rgb(26, 27, 38);
@@ -14,11 +18,11 @@ const MUTED: Color = Color::Rgb(86, 95, 137);
 const BORDER: Color = Color::Rgb(68, 75, 106);
 const CYAN: Color = Color::Rgb(125, 207, 255);
 const GREEN: Color = Color::Rgb(158, 206, 106);
+const YELLOW: Color = Color::Rgb(224, 175, 104);
 const RED: Color = Color::Rgb(247, 118, 142);
 const ORANGE: Color = Color::Rgb(255, 120, 70);
 const MAX_DASHBOARD_WIDTH: u16 = 100;
-const MAX_DASHBOARD_HEIGHT: u16 = 24;
-const MAX_LOG_DASHBOARD_HEIGHT: u16 = 30;
+const MAX_DASHBOARD_HEIGHT: u16 = 30;
 const KEYHOLE_LOGO: [&str; 6] = [
     r#"   .---------.   _  __           _           _      "#,
     r#"  /   .-.     | | |/ /___  _   _| |__   ___ | | ___ "#,
@@ -27,6 +31,32 @@ const KEYHOLE_LOGO: [&str; 6] = [
     r#" |   /___\   /  |_|\_\___| \__, |_| |_|\___/|_|\___|"#,
     r#" '----------'              |___/"#,
 ];
+const PARTIAL_BARS: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+const SPARKLINE_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Overview,
+    Trends,
+    Hardware,
+    Log,
+}
+
+impl Tab {
+    const ALL: [Tab; 4] = [Tab::Overview, Tab::Trends, Tab::Hardware, Tab::Log];
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|tab| *tab == self).unwrap()
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    pub fn previous(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
 
 fn base_style() -> Style {
     Style::default().fg(FOREGROUND).bg(BACKGROUND)
@@ -43,15 +73,13 @@ fn border_style() -> Style {
 pub fn draw(
     frame: &mut Frame,
     snapshot: &Snapshot,
-    status_url: &str,
-    log_lines: Option<&[String]>,
+    history: &History,
+    log_lines: &[String],
+    selected_tab: Tab,
+    paused: bool,
+    poll_interval: std::time::Duration,
 ) {
-    let max_height = if log_lines.is_some() {
-        MAX_LOG_DASHBOARD_HEIGHT
-    } else {
-        MAX_DASHBOARD_HEIGHT
-    };
-    let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, max_height);
+    let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, MAX_DASHBOARD_HEIGHT);
     let outer = Block::default()
         .borders(Borders::ALL)
         .style(base_style())
@@ -60,26 +88,59 @@ pub fn draw(
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
-    let constraints = if log_lines.is_some() {
-        vec![
-            Constraint::Min(8),
-            Constraint::Length(7),
-            Constraint::Length(6),
-            Constraint::Length(1),
-            Constraint::Length(6),
-        ]
-    } else {
-        vec![
-            Constraint::Min(8),
-            Constraint::Length(7),
-            Constraint::Length(1),
-            Constraint::Length(6),
-        ]
-    };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(constraints)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
         .split(inner);
+    draw_tab_bar(frame, rows[0], selected_tab);
+    match selected_tab {
+        Tab::Overview => draw_overview(frame, rows[1], snapshot),
+        Tab::Trends => draw_trends(frame, rows[1], history),
+        Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
+        Tab::Log => draw_log(frame, rows[1], log_lines),
+    }
+    let pause_action = if paused { "resume" } else { "pause" };
+    let footer = format!(
+        "Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit",
+        poll_interval.as_secs_f64()
+    );
+    frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
+}
+
+fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) {
+    let titles = ["Overview", "Trends", "Hardware", "Log"];
+    let mut spans = Vec::new();
+    for (index, title) in titles.iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled("  ", muted_style()));
+        }
+        let style = if index == selected.index() {
+            Style::default()
+                .fg(ORANGE)
+                .bg(BACKGROUND)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            base_style()
+        };
+        spans.push(Span::styled(format!(" {title} "), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(base_style()), area);
+}
+
+fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(6),
+            Constraint::Length(6),
+            Constraint::Length(1),
+            Constraint::Length(6),
+        ])
+        .split(area);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -92,22 +153,19 @@ pub fn draw(
         .split(rows[1]);
     draw_memory(frame, bottom_columns[0], &snapshot.memory);
     draw_cpu(frame, bottom_columns[1], &snapshot.cpu);
-    let (footer_row, logo_row) = if log_lines.is_some() { (3, 4) } else { (2, 3) };
-    if let Some(lines) = log_lines {
-        draw_log(frame, rows[2], lines);
-    }
-    let footer =
-        Paragraph::new(format!("q quit  r refresh  |  status: {status_url}")).style(muted_style());
-    frame.render_widget(footer, rows[footer_row]);
+    draw_logo(frame, rows[3]);
+}
+
+fn draw_logo(frame: &mut Frame, area: Rect) {
     let logo_width = KEYHOLE_LOGO
         .iter()
         .map(|line| line.chars().count() as u16)
         .max()
         .unwrap_or(0);
-    let logo_columns = Layout::default()
+    let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Min(0), Constraint::Length(logo_width)])
-        .split(rows[logo_row]);
+        .split(area);
     let logo = Paragraph::new(
         KEYHOLE_LOGO
             .iter()
@@ -115,36 +173,76 @@ pub fn draw(
             .collect::<Vec<_>>(),
     )
     .style(Style::default().fg(ORANGE).bg(BACKGROUND));
-    frame.render_widget(logo, logo_columns[1]);
+    frame.render_widget(logo, columns[1]);
 }
 
-fn draw_log(frame: &mut Frame, area: Rect, lines: &[String]) {
+fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
     let block = Block::default()
-        .title("Keyhole log")
+        .title("Live trends (last 90 samples)")
         .borders(Borders::ALL)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
-        return;
+    let metrics: [(&str, &VecDeque<f64>, &str, Color); 6] = [
+        ("Decode tok/s", &history.tok_s, "tok/s", GREEN),
+        ("GPU load", &history.gpu_util, "%", CYAN),
+        ("GPU temperature", &history.gpu_temp, "C", ORANGE),
+        ("GPU power", &history.gpu_power, "W", YELLOW),
+        ("RAM used", &history.ram_gib, "GiB", GREEN),
+        ("CPU load", &history.cpu, "%", CYAN),
+    ];
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![Constraint::Length(3); metrics.len()])
+        .split(inner);
+    for (index, (title, values, unit, color)) in metrics.iter().enumerate() {
+        let row = rows[index];
+        let label_area = Rect {
+            x: row.x,
+            y: row.y,
+            width: row.width,
+            height: 1,
+        };
+        let spark_area = Rect {
+            x: row.x,
+            y: row.y.saturating_add(1),
+            width: row.width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(format!("{title}: {}", metric_stats(values, unit))).style(base_style()),
+            label_area,
+        );
+        let spark = if values.is_empty() {
+            String::from("n/a")
+        } else {
+            sparkline(values, row.width as usize)
+        };
+        frame.render_widget(
+            Paragraph::new(spark).style(Style::default().fg(*color).bg(BACKGROUND)),
+            spark_area,
+        );
     }
+}
 
-    let tail = if lines.is_empty() {
-        vec![String::from("No Keyhole output yet")]
-    } else {
-        lines
-            .iter()
-            .skip(lines.len().saturating_sub(inner.height as usize))
-            .cloned()
-            .collect()
-    };
-    frame.render_widget(
-        Paragraph::new(tail.into_iter().map(Line::from).collect::<Vec<_>>())
-            .style(base_style())
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+fn draw_hardware(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(area);
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[0]);
+    draw_gpu_details(frame, top[0], &snapshot.gpu);
+    draw_memory(frame, top[1], &snapshot.memory);
+    let bottom = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[1]);
+    draw_cpu(frame, bottom[0], &snapshot.cpu);
+    draw_disk(frame, bottom[1], &snapshot.disk);
 }
 
 fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
@@ -213,14 +311,8 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         rows[0],
     );
 
-    let vram_ratio = match (gpu.vram_used, gpu.vram_total) {
-        (Some(used), Some(total)) if total > 0 => Some(used as f64 / total as f64),
-        _ => None,
-    };
-    let vram_label = match (gpu.vram_used, gpu.vram_total) {
-        (Some(used), Some(total)) => format!("VRAM {} / {}", gib(used), gib(total)),
-        _ => "VRAM n/a".into(),
-    };
+    let vram_ratio = memory_ratio(gpu.vram_used, gpu.vram_total);
+    let vram_label = memory_label("VRAM", gpu.vram_used, gpu.vram_total);
     render_gauge(frame, rows[1], vram_ratio, vram_label);
     let load_ratio = gpu.busy_percent.map(|value| value / 100.0);
     let load_label = gpu
@@ -241,6 +333,77 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
             .style(base_style())
             .wrap(Wrap { trim: false }),
         rows[3],
+    );
+}
+
+fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
+    let block = Block::default()
+        .title("AMD GPU / hardware")
+        .borders(Borders::ALL)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(gpu.name.clone()).style(base_style()),
+        rows[0],
+    );
+    render_gauge(
+        frame,
+        rows[1],
+        memory_ratio(gpu.vram_used, gpu.vram_total),
+        memory_label("VRAM", gpu.vram_used, gpu.vram_total),
+    );
+    render_gauge(
+        frame,
+        rows[2],
+        memory_ratio(gpu.gtt_used, gpu.gtt_total),
+        memory_label("GTT", gpu.gtt_used, gpu.gtt_total),
+    );
+    render_gauge(
+        frame,
+        rows[3],
+        gpu.busy_percent.map(|value| value / 100.0),
+        gpu.busy_percent
+            .map(|value| format!("GPU load {value:.0}%"))
+            .unwrap_or_else(|| "GPU load n/a".into()),
+    );
+
+    let pcie = match (&gpu.link_speed, gpu.link_width) {
+        (Some(speed), Some(width)) => format!("{speed} x{width}"),
+        (Some(speed), None) => speed.clone(),
+        (None, Some(width)) => format!("x{width}"),
+        (None, None) => String::from("n/a"),
+    };
+    let mut details = vec![
+        labeled("Power", format_power(gpu.power_watts)),
+        labeled("Temperature", format_temperature(gpu.temperature_c)),
+        labeled(
+            "SCLK",
+            gpu.sclk_mhz
+                .map(|value| format!("{value:.0} MHz"))
+                .unwrap_or_else(|| "n/a".into()),
+        ),
+        labeled("PCIe", pcie),
+    ];
+    if let Some(error) = &gpu.error {
+        details.push(labeled("Error", error.clone()));
+    }
+    frame.render_widget(
+        Paragraph::new(details)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        rows[4],
     );
 }
 
@@ -345,9 +508,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
             cpu.per_core_avg_percent,
             cpu.per_core_max_percent,
         ) {
-            (Some(min), Some(avg), Some(max)) => {
-                format!("{min:.0}% / {avg:.0}% / {max:.0}%")
-            }
+            (Some(min), Some(avg), Some(max)) => format!("{min:.0}% / {avg:.0}% / {max:.0}%"),
             _ => "n/a".into(),
         };
         frame.render_widget(
@@ -359,6 +520,59 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus) {
             rows[4],
         );
     }
+}
+
+fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
+    let block = Block::default()
+        .title("Disk I/O")
+        .borders(Borders::ALL)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        labeled("Read", format_rate_per_second(disk.read_mb_s, "MiB/s")),
+        labeled("Write", format_rate_per_second(disk.write_mb_s, "MiB/s")),
+        labeled("Source", String::from("/proc/diskstats")),
+    ];
+    if let Some(error) = &disk.error {
+        lines.push(labeled("Error", error.clone()));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn draw_log(frame: &mut Frame, area: Rect, lines: &[String]) {
+    let block = Block::default()
+        .title("Keyhole log")
+        .borders(Borders::ALL)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
+        return;
+    }
+
+    let tail = if lines.is_empty() {
+        vec![String::from("No Keyhole output yet")]
+    } else {
+        lines
+            .iter()
+            .skip(lines.len().saturating_sub(inner.height as usize))
+            .cloned()
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(tail.into_iter().map(Line::from).collect::<Vec<_>>())
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn centered_area(area: Rect, max_width: u16, max_height: u16) -> Rect {
@@ -383,25 +597,92 @@ fn render_gauge(frame: &mut Frame, area: Rect, ratio: Option<f64>, label: String
         return;
     }
 
+    let gauge_color = match ratio {
+        Some(value) if value >= 0.90 => RED,
+        Some(value) if value >= 0.75 => YELLOW,
+        Some(_) => GREEN,
+        None => MUTED,
+    };
     let ratio = ratio.unwrap_or(0.0).clamp(0.0, 1.0);
     let label = format!("{label} ");
     let label_width = label.chars().count() as u16;
-    let bar_width = area.width.saturating_sub(label_width + 2);
-    let filled_width = ((bar_width as f64 * ratio).round() as u16).min(bar_width);
+    let bar_width = area.width.saturating_sub(label_width.saturating_add(2));
     let mut spans = vec![Span::styled(label, base_style())];
     if bar_width > 0 {
+        let exact = bar_width as f64 * ratio;
+        let filled_width = (exact.floor() as u16).min(bar_width);
+        let fraction = exact - filled_width as f64;
+        let partial_index = (fraction * 8.0).round() as usize;
+        let has_partial = filled_width < bar_width && partial_index > 0;
+        let partial = if has_partial {
+            Some(PARTIAL_BARS[partial_index.min(7)])
+        } else {
+            None
+        };
+        let used_width = filled_width + has_partial as u16;
         spans.push(Span::styled("[", muted_style()));
         spans.push(Span::styled(
             "█".repeat(filled_width as usize),
-            Style::default().fg(ORANGE).bg(BACKGROUND),
+            Style::default().fg(gauge_color).bg(BACKGROUND),
         ));
+        if let Some(partial) = partial {
+            spans.push(Span::styled(
+                partial.to_string(),
+                Style::default().fg(gauge_color).bg(BACKGROUND),
+            ));
+        }
         spans.push(Span::styled(
-            "░".repeat((bar_width - filled_width) as usize),
+            "░".repeat((bar_width - used_width) as usize),
             muted_style(),
         ));
         spans.push(Span::styled("]", muted_style()));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base_style()), area);
+}
+
+fn sparkline(values: &VecDeque<f64>, width: usize) -> String {
+    if values.is_empty() || width == 0 {
+        return String::new();
+    }
+    let start = values.len().saturating_sub(width);
+    let sample: Vec<f64> = values.iter().skip(start).copied().collect();
+    let min = sample.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = sample.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if (max - min).abs() < f64::EPSILON {
+        return SPARKLINE_BARS[3].to_string().repeat(sample.len());
+    }
+    sample
+        .iter()
+        .map(|value| {
+            let normalized = (value - min) / (max - min);
+            let index = (normalized * 7.0).round() as usize;
+            SPARKLINE_BARS[index.min(7)]
+        })
+        .collect()
+}
+
+fn metric_stats(values: &VecDeque<f64>, unit: &str) -> String {
+    if values.is_empty() {
+        return String::from("n/a");
+    }
+    let last = values.back().copied().unwrap_or(0.0);
+    let average = values.iter().sum::<f64>() / values.len() as f64;
+    let peak = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    format!("{last:.1} {unit}  avg {average:.1}  peak {peak:.1}")
+}
+
+fn memory_ratio(used: Option<u64>, total: Option<u64>) -> Option<f64> {
+    match (used, total) {
+        (Some(used), Some(total)) if total > 0 => Some(used as f64 / total as f64),
+        _ => None,
+    }
+}
+
+fn memory_label(label: &str, used: Option<u64>, total: Option<u64>) -> String {
+    match (used, total) {
+        (Some(used), Some(total)) => format!("{label} {} / {}", gib(used), gib(total)),
+        _ => format!("{label} n/a"),
+    }
 }
 
 fn labeled(label: &str, value: String) -> Line<'static> {
@@ -414,6 +695,12 @@ fn labeled(label: &str, value: String) -> Line<'static> {
 fn format_rate(value: Option<f64>) -> String {
     value
         .map(|value| format!("{value:.1} tok/s"))
+        .unwrap_or_else(|| "n/a".into())
+}
+
+fn format_rate_per_second(value: Option<f64>, unit: &str) -> String {
+    value
+        .map(|value| format!("{value:.1} {unit}"))
         .unwrap_or_else(|| "n/a".into())
 }
 
@@ -443,6 +730,19 @@ fn gib(bytes: u64) -> String {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+    use std::time::Duration;
+
+    fn draw_test(frame: &mut Frame, tab: Tab, lines: &[String]) {
+        draw(
+            frame,
+            &Snapshot::default(),
+            &History::default(),
+            lines,
+            tab,
+            false,
+            Duration::from_secs(2),
+        );
+    }
 
     #[test]
     fn gauge_uses_distinct_utf8_glyphs_and_side_padding() {
@@ -472,7 +772,7 @@ mod tests {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw(frame, &Snapshot::default(), "status", None))
+            .draw(|frame| draw_test(frame, Tab::Overview, &[]))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -494,7 +794,7 @@ mod tests {
         let backend = TestBackend::new(100, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw(frame, &Snapshot::default(), "status", None))
+            .draw(|frame| draw_test(frame, Tab::Overview, &[]))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -515,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_mode_shows_the_keyhole_log() {
+    fn log_tab_shows_keyhole_output() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         let lines = vec![
@@ -523,7 +823,7 @@ mod tests {
             String::from("now chatcmpl-1: written 80 in 2 s"),
         ];
         terminal
-            .draw(|frame| draw(frame, &Snapshot::default(), "status", Some(&lines)))
+            .draw(|frame| draw_test(frame, Tab::Log, &lines))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -534,5 +834,14 @@ mod tests {
             .collect();
         assert!(rows.iter().any(|row| row.contains("Keyhole log")));
         assert!(rows.iter().any(|row| row.contains("written 80 in 2 s")));
+    }
+
+    #[test]
+    fn sparkline_uses_distinct_utf8_glyphs() {
+        let values = VecDeque::from([0.0, 50.0, 100.0]);
+        let spark = sparkline(&values, 3);
+        assert_eq!(spark.chars().count(), 3);
+        assert!(spark.contains('▁'));
+        assert!(spark.contains('█'));
     }
 }

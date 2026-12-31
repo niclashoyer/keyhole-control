@@ -1,14 +1,13 @@
-use serde::Serialize;
-
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub inference: InferenceStatus,
     pub gpu: GpuStatus,
     pub memory: MemoryStatus,
     pub cpu: CpuStatus,
+    pub disk: DiskStatus,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct InferenceStatus {
     pub state: String,
     pub model: String,
@@ -23,37 +22,31 @@ pub struct InferenceStatus {
 impl Default for InferenceStatus {
     fn default() -> Self {
         Self {
-            state: "Connecting".into(),
+            state: "Starting".into(),
             model: "-".into(),
             tok_per_sec: None,
             tokens: None,
             context: None,
             requests: None,
-            detail: "Waiting for Keyhole status".into(),
+            detail: "Waiting for Keyhole CLI output".into(),
             error: None,
         }
     }
 }
 
-impl InferenceStatus {
-    pub fn offline(error: String) -> Self {
-        Self {
-            state: "Offline".into(),
-            detail: error.clone(),
-            error: Some(error),
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct GpuStatus {
     pub name: String,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
+    pub gtt_used: Option<u64>,
+    pub gtt_total: Option<u64>,
     pub busy_percent: Option<f64>,
     pub power_watts: Option<f64>,
     pub temperature_c: Option<f64>,
+    pub sclk_mhz: Option<f64>,
+    pub link_speed: Option<String>,
+    pub link_width: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -63,9 +56,14 @@ impl Default for GpuStatus {
             name: "AMD GPU".into(),
             vram_used: None,
             vram_total: None,
+            gtt_used: None,
+            gtt_total: None,
             busy_percent: None,
             power_watts: None,
             temperature_c: None,
+            sclk_mhz: None,
+            link_speed: None,
+            link_width: None,
             error: None,
         }
     }
@@ -80,7 +78,7 @@ impl GpuStatus {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default)]
 pub struct MemoryStatus {
     pub total_bytes: u64,
     pub available_bytes: u64,
@@ -99,7 +97,7 @@ impl MemoryStatus {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct CpuStatus {
     pub name: String,
     pub usage_percent: Option<f64>,
@@ -125,6 +123,22 @@ impl Default for CpuStatus {
 }
 
 impl CpuStatus {
+    pub fn unavailable(error: String) -> Self {
+        Self {
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DiskStatus {
+    pub read_mb_s: Option<f64>,
+    pub write_mb_s: Option<f64>,
+    pub error: Option<String>,
+}
+
+impl DiskStatus {
     pub fn unavailable(error: String) -> Self {
         Self {
             error: Some(error),
