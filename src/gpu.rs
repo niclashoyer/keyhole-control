@@ -9,6 +9,7 @@ use std::{
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 #[cfg(target_os = "linux")]
@@ -49,6 +50,7 @@ pub fn read() -> Result<GpuStatus, String> {
         .ok()
         .filter(|name| !name.is_empty())
         .or_else(|| read_string(&device.join("product_name")))
+        .or_else(|| rocminfo_name(&device_id))
         .unwrap_or_else(|| format!("AMD GPU ({device_id})"));
     let vram_used = read_u64(&device.join("mem_info_vram_used"));
     let vram_total = read_u64(&device.join("mem_info_vram_total"));
@@ -108,6 +110,62 @@ fn read_string(path: &Path) -> Option<String> {
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn rocminfo_name(device_id: &str) -> Option<String> {
+    let output = Command::new("rocminfo").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_rocminfo_name(&String::from_utf8_lossy(&output.stdout), device_id)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_rocminfo_name(text: &str, device_id: &str) -> Option<String> {
+    let device_id = parse_device_id(device_id)?;
+    let mut marketing_name = None;
+    let mut is_gpu = false;
+    let mut chip_id = None;
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("Agent ") {
+            if is_gpu && chip_id == Some(device_id) {
+                if let Some(name) = marketing_name.take() {
+                    return Some(name);
+                }
+            }
+            marketing_name = None;
+            is_gpu = false;
+            chip_id = None;
+        } else if let Some(value) = line.strip_prefix("Marketing Name:") {
+            marketing_name = Some(value.trim().to_string()).filter(|name| !name.is_empty());
+        } else if let Some(value) = line.strip_prefix("Device Type:") {
+            is_gpu = value.trim() == "GPU";
+        } else if let Some(value) = line.strip_prefix("Chip ID:") {
+            chip_id = value
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .and_then(|(id, _)| parse_device_id(id));
+        }
+    }
+
+    if is_gpu && chip_id == Some(device_id) {
+        marketing_name
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_device_id(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let digits = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    u32::from_str_radix(digits, 16).ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -328,7 +386,7 @@ impl GpuReader {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{parse_pp_dpm_sclk, pcie_metrics, read_fan_rpm};
+    use super::{parse_pp_dpm_sclk, parse_rocminfo_name, pcie_metrics, read_fan_rpm};
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -342,6 +400,48 @@ mod tests {
         assert_eq!(parse_pp_dpm_sclk("0: 500Mhz\n"), None);
         assert_eq!(parse_pp_dpm_sclk("1: 0Mhz *\n"), None);
         assert_eq!(parse_pp_dpm_sclk("1: invalidMhz *\n"), None);
+    }
+
+    #[test]
+    fn finds_rocminfo_name_by_gpu_chip_id() {
+        let text = "\
+Agent 1
+  Marketing Name:          AMD Ryzen 9 9900X 12-Core Processor
+  Device Type:             CPU
+  Chip ID:                 29772(0x744c)
+Agent 2
+  Marketing Name:          AMD Radeon RX 7900 XT
+  Device Type:             GPU
+  Chip ID:                 29772(0x744c)
+Agent 3
+  Marketing Name:          AMD Radeon 610M
+  Device Type:             GPU
+  Chip ID:                 5056(0x13c0)
+";
+        assert_eq!(
+            parse_rocminfo_name(text, "0x744c"),
+            Some("AMD Radeon RX 7900 XT".into())
+        );
+        assert_eq!(
+            parse_rocminfo_name(text, "0X744C"),
+            Some("AMD Radeon RX 7900 XT".into())
+        );
+        assert_eq!(
+            parse_rocminfo_name(text, "0x13c0"),
+            Some("AMD Radeon 610M".into())
+        );
+    }
+
+    #[test]
+    fn ignores_cpu_and_unknown_rocminfo_agents() {
+        let text = "\
+Agent 1
+  Marketing Name:          AMD Ryzen 9 9900X 12-Core Processor
+  Device Type:             CPU
+  Chip ID:                 29772(0x744c)
+";
+        assert_eq!(parse_rocminfo_name(text, "0x744c"), None);
+        assert_eq!(parse_rocminfo_name(text, "0x13c0"), None);
     }
 
     fn sensor_fixture(name: &str) -> PathBuf {
