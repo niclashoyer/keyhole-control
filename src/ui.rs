@@ -105,6 +105,10 @@ pub fn draw(
     data: TabData,
     selected_tab: Tab,
 ) -> Vec<(Rect, Tab)> {
+    let terminal_area = frame.area();
+    frame
+        .buffer_mut()
+        .set_style(terminal_area, Style::default().bg(BACKGROUND));
     let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, MAX_DASHBOARD_HEIGHT);
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -1788,5 +1792,29 @@ mod tests {
             tab_at(&regions, inference.x + 1, inference.y + 1),
             Some(Tab::Trends)
         );
+    }
+
+    #[test]
+    fn background_fills_the_whole_terminal() {
+        let backend = TestBackend::new(150, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &Snapshot::default(),
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        log_scroll: 0,
+                        logo_tick: 0,
+                    },
+                    Tab::Overview,
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        assert!(buffer.content.iter().all(|cell| cell.bg == BACKGROUND));
     }
 }
