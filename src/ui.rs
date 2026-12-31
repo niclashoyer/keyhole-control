@@ -415,6 +415,9 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
     );
     render_gauge(frame, rows[1], tokens_ratio, String::new());
     let mut remaining = vec![labeled("Requests", format_count(status.requests))];
+    if let (Some(vram), Some(ram)) = (status.experts_vram, status.experts_ram) {
+        remaining.push(labeled("Experts", format!("{vram} in VRAM, {ram} in RAM")));
+    }
     if let Some(error) = &status.error {
         remaining.push(labeled("Error", error.clone()));
     }
@@ -1082,6 +1085,44 @@ mod tests {
             .unwrap();
         let cpu_row = rows.iter().position(|row| row.contains("CPU")).unwrap();
         assert_eq!(memory_row, cpu_row);
+    }
+
+    #[test]
+    fn overview_shows_cached_expert_counts() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let snapshot = Snapshot {
+            inference: InferenceStatus {
+                experts_vram: Some(5161),
+                experts_ram: Some(1200),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &snapshot,
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        log_scroll: 0,
+                        logo_tick: 0,
+                    },
+                    Tab::Overview,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let symbols: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(symbols.contains("Experts:"), "missing experts label");
+        assert!(
+            symbols.contains("5161 in VRAM, 1200 in RAM"),
+            "missing expert counts"
+        );
     }
 
     #[test]

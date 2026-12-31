@@ -31,6 +31,8 @@ pub struct InferenceStatus {
     pub prompt_tokens: Option<u64>,
     pub reading_total: Option<u64>,
     pub requests: Option<u64>,
+    pub experts_vram: Option<u64>,
+    pub experts_ram: Option<u64>,
     pub detail: String,
     pub error: Option<String>,
 }
@@ -48,6 +50,8 @@ impl Default for InferenceStatus {
             prompt_tokens: None,
             reading_total: None,
             requests: None,
+            experts_vram: None,
+            experts_ram: None,
             detail: "Waiting for Keyhole CLI output".into(),
             error: None,
         }

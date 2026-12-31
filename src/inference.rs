@@ -4,6 +4,7 @@ use regex::Regex;
 const MAX_REQUESTS: usize = 50;
 
 struct LogPatterns {
+    loaded: Regex,
     serving: Regex,
     serving_context: Regex,
     now_write: Regex,
@@ -16,6 +17,8 @@ struct LogPatterns {
 impl LogPatterns {
     fn new() -> Self {
         Self {
+            loaded: Regex::new(r"^loaded in ([\d.]+) s: (\d+) experts in VRAM, room for (\d+) in RAM( \(NOT locked\))?")
+                .expect("valid loaded regex"),
             serving: Regex::new(r"^serving (\S+)").expect("valid serving regex"),
             serving_context: Regex::new(r"context of (\d+) tokens")
                 .expect("valid serving context regex"),
@@ -83,7 +86,12 @@ impl LogParser {
             model_code,
             context_override,
         } = self;
-        let found = if let Some(captures) = patterns.serving.captures(line) {
+        let found = if let Some(captures) = patterns.loaded.captures(line) {
+            status.experts_vram = captures[2].parse::<u64>().ok();
+            status.experts_ram = captures[3].parse::<u64>().ok();
+            status.detail = line.into();
+            true
+        } else if let Some(captures) = patterns.serving.captures(line) {
             status.state = "Ready".into();
             status.model = match model_code {
                 Some(code) => code.clone(),
@@ -220,6 +228,33 @@ mod tests {
         let status = parser.push("now chatcmpl-1: written 160 in 4 s").unwrap();
         assert_eq!(status.tokens, Some(160));
         assert_eq!(status.context, Some(4096));
+    }
+
+    #[test]
+    fn parses_expert_counts_from_the_load_line() {
+        let mut parser = LogParser::new();
+        let status = parser
+            .push("loaded in 12.3 s: 5161 experts in VRAM, room for 1200 in RAM")
+            .unwrap();
+        assert_eq!(status.experts_vram, Some(5161));
+        assert_eq!(status.experts_ram, Some(1200));
+        assert_eq!(status.state, "Starting");
+
+        let status = parser
+            .push("serving keyhole-model on local context of 4096 tokens")
+            .unwrap();
+        assert_eq!(status.experts_vram, Some(5161));
+        assert_eq!(status.experts_ram, Some(1200));
+    }
+
+    #[test]
+    fn parses_expert_counts_with_unlocked_ram() {
+        let mut parser = LogParser::new();
+        let status = parser
+            .push("loaded in 3.0 s: 4000 experts in VRAM, room for 500 in RAM (NOT locked)")
+            .unwrap();
+        assert_eq!(status.experts_vram, Some(4000));
+        assert_eq!(status.experts_ram, Some(500));
     }
 
     #[test]
