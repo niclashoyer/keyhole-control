@@ -52,8 +52,7 @@ pub fn read() -> Result<GpuStatus, String> {
     let gtt_total = read_u64(&device.join("mem_info_gtt_total"));
     let busy_percent = read_f64(&device.join("gpu_busy_percent"));
     let (power_watts, power_limit_watts, temperature_c, sclk_mhz) = hwmon_metrics(&device);
-    let link_speed = read_string(&device.join("link_speed"));
-    let link_width = read_u64(&device.join("link_width"));
+    let (link_speed, link_width) = pcie_metrics(&device);
     let error = if vram_used.is_none() && gtt_used.is_none() {
         Some("GPU memory metrics unavailable".into())
     } else {
@@ -99,6 +98,15 @@ fn read_u64(path: &Path) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn read_f64(path: &Path) -> Option<f64> {
     read_string(path).and_then(|text| text.parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn pcie_metrics(device: &Path) -> (Option<String>, Option<u64>) {
+    let link_speed = read_string(&device.join("current_link_speed"))
+        .or_else(|| read_string(&device.join("link_speed")));
+    let link_width = read_u64(&device.join("current_link_width"))
+        .or_else(|| read_u64(&device.join("link_width")));
+    (link_speed, link_width)
 }
 
 #[cfg(target_os = "linux")]
@@ -244,7 +252,8 @@ pub fn read() -> Result<GpuStatus, String> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::parse_pp_dpm_sclk;
+    use super::{parse_pp_dpm_sclk, pcie_metrics};
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn parses_active_pp_dpm_sclk() {
@@ -257,5 +266,35 @@ mod tests {
         assert_eq!(parse_pp_dpm_sclk("0: 500Mhz\n"), None);
         assert_eq!(parse_pp_dpm_sclk("1: 0Mhz *\n"), None);
         assert_eq!(parse_pp_dpm_sclk("1: invalidMhz *\n"), None);
+    }
+
+    fn pcie_fixture(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "keyhole-dashboard-pcie-{name}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn reads_current_pcie_link_attributes() {
+        let device = pcie_fixture("current");
+        fs::write(device.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        fs::write(device.join("current_link_width"), "16\n").unwrap();
+        let metrics = pcie_metrics(&device);
+        fs::remove_dir_all(&device).unwrap();
+        assert_eq!(metrics, (Some("16.0 GT/s PCIe".into()), Some(16)));
+    }
+
+    #[test]
+    fn falls_back_to_legacy_pcie_link_attributes() {
+        let device = pcie_fixture("legacy");
+        fs::write(device.join("link_speed"), "8.0 GT/s PCIe\n").unwrap();
+        fs::write(device.join("link_width"), "8\n").unwrap();
+        let metrics = pcie_metrics(&device);
+        fs::remove_dir_all(&device).unwrap();
+        assert_eq!(metrics, (Some("8.0 GT/s PCIe".into()), Some(8)));
     }
 }

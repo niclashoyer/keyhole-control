@@ -27,7 +27,7 @@ use std::{
     env, io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc, Arc,
     },
     thread,
     time::Duration,
@@ -36,12 +36,11 @@ use sysinfo::{System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_LOG_LINES: usize = 200;
-const POLL_INTERVALS: [f64; 6] = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
 
 #[derive(Clone)]
 struct Config {
     poll_interval: Duration,
-    max_tokens: Option<u64>,
+    context: Option<u64>,
     keyhole: LaunchConfig,
 }
 
@@ -54,7 +53,7 @@ fn main() -> Result<()> {
 
 fn parse_args() -> Result<Option<Config>> {
     let mut poll_interval = DEFAULT_POLL_INTERVAL;
-    let mut max_tokens = None;
+    let mut context = None;
     let mut keyhole_executable = None;
     let mut keyhole_args = Vec::new();
     let mut args = env::args().skip(1);
@@ -79,11 +78,11 @@ fn parse_args() -> Result<Option<Config>> {
                 }
                 poll_interval = Duration::from_secs_f64(seconds);
             }
-            "--max-tokens" => {
+            "--context" => {
                 let value = args
                     .next()
-                    .ok_or_else(|| anyhow!("--max-tokens requires a token count"))?;
-                max_tokens = Some(parse_token_count(&value)?);
+                    .ok_or_else(|| anyhow!("--context requires a context size"))?;
+                context = Some(parse_context(&value)?);
             }
             "--" => {
                 if keyhole_executable.is_none() {
@@ -106,7 +105,7 @@ fn parse_args() -> Result<Option<Config>> {
     };
     Ok(Some(Config {
         poll_interval,
-        max_tokens,
+        context,
         keyhole: LaunchConfig {
             executable,
             args: keyhole_args,
@@ -114,7 +113,7 @@ fn parse_args() -> Result<Option<Config>> {
     }))
 }
 
-fn parse_token_count(value: &str) -> Result<u64> {
+fn parse_context(value: &str) -> Result<u64> {
     let (digits, multiplier) = match value.as_bytes().last().copied() {
         Some(b'k') | Some(b'K') => (&value[..value.len() - 1], 1024_u64),
         Some(b'm') | Some(b'M') => (&value[..value.len() - 1], 1024_u64 * 1024),
@@ -123,12 +122,12 @@ fn parse_token_count(value: &str) -> Result<u64> {
     };
     let number = digits
         .parse::<u64>()
-        .map_err(|_| anyhow!("Invalid max tokens: {value}"))?;
+        .map_err(|_| anyhow!("Invalid context size: {value}"))?;
     let parsed = number
         .checked_mul(multiplier)
-        .ok_or_else(|| anyhow!("Max tokens value is too large: {value}"))?;
+        .ok_or_else(|| anyhow!("Context size is too large: {value}"))?;
     if parsed == 0 {
-        bail!("Max tokens must be greater than zero");
+        bail!("Context size must be greater than zero");
     }
     Ok(parsed)
 }
@@ -139,14 +138,13 @@ fn usage() -> &'static str {
      Options:\n\
        --keyhole EXECUTABLE  Launch Keyhole and parse its CLI output (required)\n\
        --poll-interval SECS  Hardware refresh interval (default: 2)\n\
-       --max-tokens N       Writing gauge limit (e.g. 160, 128k, 2m)\n\
+       --context N          Total context size for the writing gauge (dashboard only; examples: 4096, 128k, 2m)\n\
        -h, --help            Show this help\n\
      \n\
      Example:\n\
        keyhole-dashboard --keyhole keyhole -- --model /path/to/model\n\
      \n\
-     Controls: 1-5 select panes, Tab/Left/Right cycle tabs, Space pauses, +/- changes polling,\n\
-     r refreshes, q or Ctrl-C quits."
+     Controls: 1-5 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }
 
 fn print_usage() {
@@ -302,33 +300,25 @@ fn event_loop(
     log_receiver: mpsc::Receiver<String>,
     log_lines: &mut Vec<String>,
 ) -> Result<()> {
-    let worker_paused = Arc::new(AtomicBool::new(false));
-    let worker_interval = Arc::new(Mutex::new(config.poll_interval));
-    let worker_paused_for_thread = Arc::clone(&worker_paused);
-    let worker_interval_for_thread = Arc::clone(&worker_interval);
+    let poll_interval = config.poll_interval;
     let worker_terminate = Arc::clone(terminate);
     let (sender, receiver) = mpsc::channel();
 
     thread::spawn(move || {
         let mut collector = Collector::new();
         while !worker_terminate.load(Ordering::Relaxed) {
-            if !worker_paused_for_thread.load(Ordering::Relaxed) {
-                let snapshot = collector.collect();
-                if sender.send(snapshot).is_err() {
-                    break;
-                }
+            let snapshot = collector.collect();
+            if sender.send(snapshot).is_err() {
+                break;
             }
-            let interval = *worker_interval_for_thread.lock().unwrap();
-            thread::sleep(interval);
+            thread::sleep(poll_interval);
         }
     });
-
-    let mut manual_collector = Collector::new();
     let mut log_parser = LogParser::new();
     let mut log_status = InferenceStatus::default();
-    if let Some(max_tokens) = config.max_tokens {
-        log_parser = log_parser.with_max_tokens(max_tokens);
-        log_status.max_tokens = Some(max_tokens);
+    if let Some(context) = config.context {
+        log_parser = log_parser.with_context(context);
+        log_status.context = Some(context);
     }
     if let Some(code) = keyhole_model_code(&config.keyhole.args) {
         log_parser = log_parser.with_model_code(code.clone());
@@ -341,8 +331,6 @@ fn event_loop(
     let mut history = History::default();
     let mut selected_tab = ui::Tab::Overview;
     let mut log_scroll = 0;
-    let mut paused = false;
-    let mut current_interval = config.poll_interval;
 
     terminal.draw(|frame| {
         ui::draw(
@@ -355,8 +343,6 @@ fn event_loop(
                 log_scroll,
             },
             selected_tab,
-            paused,
-            current_interval,
         )
     })?;
 
@@ -428,24 +414,6 @@ fn event_loop(
                             selected_tab = tab;
                         }
                     }
-                    KeyCode::Char(' ') => {
-                        paused = !paused;
-                        worker_paused.store(paused, Ordering::Relaxed);
-                    }
-                    KeyCode::Char('+') | KeyCode::Char('=') => {
-                        current_interval = change_poll_interval(current_interval, -1);
-                        *worker_interval.lock().unwrap() = current_interval;
-                    }
-                    KeyCode::Char('-') => {
-                        current_interval = change_poll_interval(current_interval, 1);
-                        *worker_interval.lock().unwrap() = current_interval;
-                    }
-                    KeyCode::Char('r') => {
-                        let mut next = manual_collector.collect();
-                        next.inference = log_status.clone();
-                        snapshot = next;
-                        history.update(&snapshot);
-                    }
                     _ => {}
                 }
                 should_draw = true;
@@ -464,8 +432,6 @@ fn event_loop(
                         log_scroll,
                     },
                     selected_tab,
-                    paused,
-                    current_interval,
                 )
             })?;
         }
@@ -473,25 +439,9 @@ fn event_loop(
     Ok(())
 }
 
-fn change_poll_interval(current: Duration, step: isize) -> Duration {
-    let seconds = current.as_secs_f64();
-    let mut nearest = 0;
-    let mut distance = f64::INFINITY;
-    for (index, value) in POLL_INTERVALS.iter().enumerate() {
-        let candidate = (value - seconds).abs();
-        if candidate < distance {
-            nearest = index;
-            distance = candidate;
-        }
-    }
-    let next = (nearest as isize + step).clamp(0, POLL_INTERVALS.len() as isize - 1) as usize;
-    Duration::from_secs_f64(POLL_INTERVALS[next])
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{change_poll_interval, keyhole_model_code, parse_token_count, write_log_replay};
-    use std::time::Duration;
+    use super::{keyhole_model_code, parse_context, write_log_replay};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -499,34 +449,18 @@ mod tests {
 
     #[test]
     fn parses_plain_and_suffixed_token_counts() {
-        assert_eq!(parse_token_count("160").unwrap(), 160);
-        assert_eq!(parse_token_count("128k").unwrap(), 131_072);
-        assert_eq!(parse_token_count("2M").unwrap(), 2 * 1024 * 1024);
-        assert_eq!(parse_token_count("1g").unwrap(), 1024 * 1024 * 1024);
+        assert_eq!(parse_context("160").unwrap(), 160);
+        assert_eq!(parse_context("128k").unwrap(), 131_072);
+        assert_eq!(parse_context("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_context("1g").unwrap(), 1024 * 1024 * 1024);
     }
 
     #[test]
     fn rejects_invalid_or_overflowing_token_counts() {
         for value in ["0", "0k", "nope", "1.5k", "k", "-1"] {
-            assert!(parse_token_count(value).is_err(), "accepted {value}");
+            assert!(parse_context(value).is_err(), "accepted {value}");
         }
-        assert!(parse_token_count(&format!("{}k", u64::MAX)).is_err());
-    }
-
-    #[test]
-    fn polling_interval_steps_through_presets() {
-        assert_eq!(
-            change_poll_interval(Duration::from_secs(2), 1),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            change_poll_interval(Duration::from_secs(2), -1),
-            Duration::from_secs(1)
-        );
-        assert_eq!(
-            change_poll_interval(Duration::from_secs(30), 1),
-            Duration::from_secs(30)
-        );
+        assert!(parse_context(&format!("{}k", u64::MAX)).is_err());
     }
 
     #[test]

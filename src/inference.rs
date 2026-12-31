@@ -5,6 +5,7 @@ const MAX_REQUESTS: usize = 50;
 
 struct LogPatterns {
     serving: Regex,
+    serving_context: Regex,
     now_write: Regex,
     now_read: Regex,
     now_reading: Regex,
@@ -16,6 +17,8 @@ impl LogPatterns {
     fn new() -> Self {
         Self {
             serving: Regex::new(r"^serving (\S+)").expect("valid serving regex"),
+            serving_context: Regex::new(r"context of (\d+) tokens")
+                .expect("valid serving context regex"),
             now_write: Regex::new(r"^now \S+: written (\d+) in ([\d.]+) s")
                 .expect("valid write regex"),
             now_read: Regex::new(r"^now \S+: read (\d+) of (\d+) in ([\d.]+) s")
@@ -37,6 +40,7 @@ pub struct LogParser {
     patterns: LogPatterns,
     requests: Vec<RequestRecord>,
     model_code: Option<String>,
+    context_override: Option<u64>,
 }
 
 impl LogParser {
@@ -46,6 +50,7 @@ impl LogParser {
             patterns: LogPatterns::new(),
             requests: Vec::new(),
             model_code: None,
+            context_override: None,
         }
     }
 
@@ -55,8 +60,9 @@ impl LogParser {
         self
     }
 
-    pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
-        self.status.max_tokens = Some(max_tokens);
+    pub fn with_context(mut self, context: u64) -> Self {
+        self.context_override = Some(context);
+        self.status.context = Some(context);
         self
     }
 
@@ -70,6 +76,7 @@ impl LogParser {
             patterns,
             requests,
             model_code,
+            context_override,
         } = self;
         let found = if let Some(captures) = patterns.serving.captures(line) {
             status.state = "Ready".into();
@@ -77,6 +84,15 @@ impl LogParser {
                 Some(code) => code.clone(),
                 None => captures[1].to_string(),
             };
+            status.context = (*context_override).or_else(|| {
+                patterns
+                    .serving_context
+                    .captures(line)
+                    .and_then(|captures| captures[1].parse::<u64>().ok())
+            });
+            status.tokens = None;
+            status.prompt_tokens = None;
+            status.reading_total = None;
             status.read_tok_per_sec = None;
             status.write_tok_per_sec = None;
             status.detail = line.into();
@@ -98,7 +114,10 @@ impl LogParser {
             let seconds = captures[3].parse::<f64>().unwrap_or(0.0);
             status.state = "Reading".into();
             status.tokens = tokens;
-            status.context = total;
+            if status.prompt_tokens.is_none() {
+                status.prompt_tokens = total;
+            }
+            status.reading_total = total;
             let rate = tokens.map(|count| count as f64 / seconds.max(0.01));
             status.tok_per_sec = rate;
             status.read_tok_per_sec = rate;
@@ -108,7 +127,8 @@ impl LogParser {
         } else if let Some(captures) = patterns.now_reading.captures(line) {
             status.state = "Reading".into();
             status.tokens = captures[1].parse::<u64>().ok();
-            status.context = captures[2].parse::<u64>().ok();
+            status.prompt_tokens = captures[2].parse::<u64>().ok();
+            status.reading_total = None;
             status.tok_per_sec = None;
             status.read_tok_per_sec = None;
             status.write_tok_per_sec = None;
@@ -143,10 +163,8 @@ impl LogParser {
             status.tok_per_sec = tok_per_sec;
             status.read_tok_per_sec = read_tok_per_sec;
             status.write_tok_per_sec = tok_per_sec;
-            status.context = match (prompt, written) {
-                (Some(prompt), Some(written)) => Some(prompt.saturating_add(written)),
-                _ => None,
-            };
+            status.prompt_tokens = prompt;
+            status.reading_total = None;
             status.requests = Some(status.requests.unwrap_or(0) + 1);
             status.detail = line.into();
             true
@@ -171,30 +189,41 @@ mod tests {
         assert_eq!(status.tok_per_sec, Some(40.0));
         assert_eq!(status.read_tok_per_sec, None);
         assert_eq!(status.write_tok_per_sec, Some(40.0));
+        assert_eq!(status.context, Some(4096));
     }
 
     #[test]
-    fn max_tokens_override_persists_across_log_updates() {
-        let mut parser = LogParser::new().with_max_tokens(160);
+    fn context_override_persists_across_log_updates() {
+        let mut parser = LogParser::new().with_context(4096);
         let status = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
         assert_eq!(status.state, "Writing");
-        assert_eq!(status.max_tokens, Some(160));
+        assert_eq!(status.context, Some(4096));
 
         let status = parser.push("now chatcmpl-1: written 160 in 4 s").unwrap();
         assert_eq!(status.tokens, Some(160));
-        assert_eq!(status.max_tokens, Some(160));
+        assert_eq!(status.context, Some(4096));
     }
 
     #[test]
     fn parses_reading_rate_separately() {
         let mut parser = LogParser::new();
-        let status = parser
-            .push("now chatcmpl-1: read 80 of 100 in 2 s")
-            .unwrap();
+        parser.push("now chatcmpl-1: reading 80 of 100 prompt tokens");
+        let status = parser.push("now chatcmpl-1: read 40 of 80 in 2 s").unwrap();
         assert_eq!(status.state, "Reading");
-        assert_eq!(status.tok_per_sec, Some(40.0));
-        assert_eq!(status.read_tok_per_sec, Some(40.0));
+        assert_eq!(status.tok_per_sec, Some(20.0));
+        assert_eq!(status.read_tok_per_sec, Some(20.0));
         assert_eq!(status.write_tok_per_sec, None);
+        assert_eq!(status.prompt_tokens, Some(100));
+        assert_eq!(status.reading_total, Some(80));
+    }
+
+    #[test]
+    fn explicit_context_overrides_the_serving_announcement() {
+        let mut parser = LogParser::new().with_context(8192);
+        let status = parser
+            .push("serving keyhole-model on local context of 4096 tokens")
+            .unwrap();
+        assert_eq!(status.context, Some(8192));
     }
 
     #[test]
@@ -210,6 +239,7 @@ mod tests {
     fn incremental_log_parser_preserves_model_and_counts_requests() {
         let mut parser = LogParser::new();
         parser.push("serving keyhole-model on local context of 4096 tokens");
+        parser.push("now chatcmpl-1: reading 80 of 100 prompt tokens");
         let writing = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
         assert_eq!(writing.state, "Writing");
         assert_eq!(writing.model, "keyhole-model");
@@ -221,7 +251,8 @@ mod tests {
         assert_eq!(finished.state, "Idle");
         assert_eq!(finished.model, "keyhole-model");
         assert_eq!(finished.tokens, Some(80));
-        assert_eq!(finished.context, Some(180));
+        assert_eq!(finished.context, Some(4096));
+        assert_eq!(finished.prompt_tokens, Some(100));
         assert_eq!(finished.requests, Some(1));
         assert_eq!(finished.tok_per_sec, Some(40.0));
         assert_eq!(finished.read_tok_per_sec, Some(20.0));

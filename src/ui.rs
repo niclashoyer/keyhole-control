@@ -96,8 +96,6 @@ pub fn draw(
     history: &History,
     data: TabData,
     selected_tab: Tab,
-    paused: bool,
-    poll_interval: std::time::Duration,
 ) {
     let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, MAX_DASHBOARD_HEIGHT);
     let outer = Block::default()
@@ -124,16 +122,12 @@ pub fn draw(
         Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
         Tab::Requests => draw_requests(frame, rows[1], data.requests),
     }
-    let pause_action = if paused { "resume" } else { "pause" };
     let scroll_hint = if selected_tab == Tab::Log {
         "  Up/Down scroll"
     } else {
         ""
     };
-    let footer = format!(
-        "1-5 panes  Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit{scroll_hint}",
-        poll_interval.as_secs_f64()
-    );
+    let footer = format!("1-5 panes  Tab/Left/Right tabs  q quit{scroll_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
 }
 
@@ -296,40 +290,42 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
         ])
         .split(inner);
     let (tokens_label, tokens_value, tokens_ratio) = match status.state.as_str() {
-        "Reading" => (
-            "Tokens / context",
-            format!(
-                "{} / {}",
-                format_count(status.tokens),
-                format_count(status.context)
-            ),
-            memory_ratio(status.tokens, status.context),
-        ),
+        "Reading" => {
+            let total = status.reading_total.or(status.prompt_tokens);
+            (
+                "Tokens / context",
+                format!("{} / {}", format_count(status.tokens), format_count(total)),
+                memory_ratio(status.tokens, total),
+            )
+        }
         "Writing" => {
-            let ratio = memory_ratio(status.tokens, status.max_tokens);
-            if ratio.is_some() {
+            let limit = estimated_output_limit(status);
+            if let Some(limit) = limit {
                 (
                     "Tokens / max",
                     format!(
                         "{} / {}",
                         format_count(status.tokens),
-                        format_count(status.max_tokens)
+                        format_count(Some(limit))
                     ),
-                    ratio,
+                    memory_ratio(status.tokens, Some(limit)),
                 )
             } else {
                 ("Tokens written", format_count(status.tokens), None)
             }
         }
-        _ => (
-            "Tokens / context",
-            format!(
-                "{} / {}",
-                format_count(status.tokens),
-                format_count(status.context)
-            ),
-            None,
-        ),
+        _ => {
+            let context_used = used_context(status).or(status.context);
+            (
+                "Tokens / context",
+                format!(
+                    "{} / {}",
+                    format_count(status.tokens),
+                    format_count(context_used)
+                ),
+                None,
+            )
+        }
     };
     let lines = vec![
         Line::from(vec![
@@ -346,9 +342,7 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             .wrap(Wrap { trim: false }),
         rows[0],
     );
-    if tokens_ratio.is_some() {
-        render_gauge(frame, rows[1], tokens_ratio, String::new());
-    }
+    render_gauge(frame, rows[1], tokens_ratio, String::new());
     let mut remaining = vec![labeled("Requests", format_count(status.requests))];
     if let Some(error) = &status.error {
         remaining.push(labeled("Error", error.clone()));
@@ -805,7 +799,11 @@ fn metric_stats(values: &VecDeque<f64>, unit: &str) -> String {
     let last = values.back().copied().unwrap_or(0.0);
     let average = values.iter().sum::<f64>() / values.len() as f64;
     let peak = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    format!("{last:.1} {unit}  avg {average:.1}  peak {peak:.1}")
+    if unit == "W" {
+        format!("{last:.0} {unit}  avg {average:.0}  peak {peak:.0}")
+    } else {
+        format!("{last:.1} {unit}  avg {average:.1}  peak {peak:.1}")
+    }
 }
 
 fn memory_ratio(used: Option<u64>, total: Option<u64>) -> Option<f64> {
@@ -813,6 +811,18 @@ fn memory_ratio(used: Option<u64>, total: Option<u64>) -> Option<f64> {
         (Some(used), Some(total)) if total > 0 => Some(used as f64 / total as f64),
         _ => None,
     }
+}
+
+fn estimated_output_limit(status: &InferenceStatus) -> Option<u64> {
+    let context = status.context?;
+    let prompt = status.prompt_tokens?;
+    context
+        .checked_sub(prompt)
+        .filter(|remaining| *remaining > 0)
+}
+
+fn used_context(status: &InferenceStatus) -> Option<u64> {
+    Some(status.prompt_tokens?.saturating_add(status.tokens?))
 }
 
 fn memory_label(label: &str, used: Option<u64>, total: Option<u64>) -> String {
@@ -849,9 +859,9 @@ fn format_count(value: Option<u64>) -> String {
 
 fn format_power(value: Option<f64>, limit: Option<f64>) -> String {
     match (value, limit) {
-        (Some(value), Some(limit)) => format!("{value:.1} W / {limit:.1} W limit"),
-        (Some(value), None) => format!("{value:.1} W"),
-        (None, Some(limit)) => format!("n/a / {limit:.1} W limit"),
+        (Some(value), Some(limit)) => format!("{value:.0} W / {limit:.0} W limit"),
+        (Some(value), None) => format!("{value:.0} W"),
+        (None, Some(limit)) => format!("n/a / {limit:.0} W limit"),
         (None, None) => "n/a".into(),
     }
 }
@@ -870,7 +880,6 @@ fn gib(bytes: u64) -> String {
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
-    use std::time::Duration;
 
     fn draw_test(frame: &mut Frame, tab: Tab, lines: &[String]) {
         draw(
@@ -883,8 +892,6 @@ mod tests {
                 log_scroll: 0,
             },
             tab,
-            false,
-            Duration::from_secs(2),
         );
     }
 
@@ -1028,8 +1035,6 @@ mod tests {
                         log_scroll: 0,
                     },
                     Tab::Requests,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
@@ -1066,8 +1071,6 @@ mod tests {
                         log_scroll: 0,
                     },
                     Tab::Trends,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
@@ -1099,7 +1102,9 @@ mod tests {
             inference: InferenceStatus {
                 state: "Reading".into(),
                 tokens: Some(50),
-                context: Some(100),
+                context: Some(4096),
+                prompt_tokens: Some(200),
+                reading_total: Some(100),
                 ..InferenceStatus::default()
             },
             ..Snapshot::default()
@@ -1116,8 +1121,6 @@ mod tests {
                         log_scroll: 0,
                     },
                     Tab::Overview,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
@@ -1140,7 +1143,7 @@ mod tests {
     }
 
     #[test]
-    fn writing_shows_tokens_without_a_context_gauge() {
+    fn writing_shows_an_empty_gauge_without_prompt_context() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
@@ -1164,8 +1167,6 @@ mod tests {
                         log_scroll: 0,
                     },
                     Tab::Overview,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
@@ -1183,19 +1184,20 @@ mod tests {
         let gauge_row = &rows[tokens_row + 1];
         assert!(!rows.iter().any(|row| row.contains("Tokens / context")));
         assert!(!gauge_row.contains('━'));
-        assert!(!gauge_row.contains('─'));
+        assert!(gauge_row.contains('─'));
         assert!(!gauge_row.contains('╾'));
     }
 
     #[test]
-    fn writing_shows_a_gauge_when_max_tokens_is_configured() {
+    fn writing_shows_a_gauge_from_context_and_prompt_size() {
         let backend = TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
             inference: InferenceStatus {
                 state: "Writing".into(),
-                tokens: Some(80),
-                max_tokens: Some(160),
+                tokens: Some(50),
+                context: Some(200),
+                prompt_tokens: Some(100),
                 ..InferenceStatus::default()
             },
             ..Snapshot::default()
@@ -1212,8 +1214,6 @@ mod tests {
                         log_scroll: 0,
                     },
                     Tab::Overview,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
@@ -1226,7 +1226,7 @@ mod tests {
             .collect();
         let tokens_row = rows
             .iter()
-            .position(|row| row.contains("Tokens / max: 80 / 160"))
+            .position(|row| row.contains("Tokens / max: 50 / 100"))
             .unwrap();
         let gauge_row = &rows[tokens_row + 1];
         assert!(gauge_row.contains('━'));
@@ -1238,10 +1238,16 @@ mod tests {
     fn power_format_includes_the_configured_limit() {
         assert_eq!(
             format_power(Some(275.0), Some(282.0)),
-            "275.0 W / 282.0 W limit"
+            "275 W / 282 W limit"
         );
-        assert_eq!(format_power(Some(275.0), None), "275.0 W");
-        assert_eq!(format_power(None, Some(282.0)), "n/a / 282.0 W limit");
+        assert_eq!(format_power(Some(275.0), None), "275 W");
+        assert_eq!(format_power(None, Some(282.0)), "n/a / 282 W limit");
+    }
+
+    #[test]
+    fn power_trends_use_whole_watts() {
+        let values = VecDeque::from([275.4, 282.6]);
+        assert_eq!(metric_stats(&values, "W"), "283 W  avg 279  peak 283");
     }
 
     #[test]
@@ -1261,8 +1267,6 @@ mod tests {
                         log_scroll: 2,
                     },
                     Tab::Log,
-                    false,
-                    Duration::from_secs(2),
                 );
             })
             .unwrap();
