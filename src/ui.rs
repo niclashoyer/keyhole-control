@@ -1,8 +1,8 @@
 use crate::{
     history::History,
     model::{
-        CpuStatus, DiskStatus, GpuStatus, InferenceStatus, LogEntry, MemoryStatus, RequestRecord,
-        Snapshot,
+        CpuStatus, DiskStatus, GpuStatus, InferenceState, InferenceStatus, LogEntry, MemoryStatus,
+        RequestRecord, Snapshot,
     },
 };
 use ratatui::{
@@ -30,7 +30,7 @@ const ORANGE: Color = Color::Rgb(255, 120, 70);
 const LOGO_WHITE: Color = Color::Rgb(255, 255, 255);
 const LOGO_TAIL: Color = Color::Rgb(255, 200, 150);
 const LOGO_TAIL_FADE: Color = Color::Rgb(255, 150, 90);
-const MAX_DASHBOARD_WIDTH: u16 = 110;
+const MAX_DASHBOARD_WIDTH: u16 = 120;
 const MAX_DASHBOARD_HEIGHT: u16 = 30;
 const KEYHOLE_LOGO: [&str; 6] = [
     r#"   .---------.   _  __           _           _      "#,
@@ -104,7 +104,7 @@ pub fn draw(
     history: &History,
     data: TabData,
     selected_tab: Tab,
-) {
+) -> Vec<(Rect, Tab)> {
     let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, MAX_DASHBOARD_HEIGHT);
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -122,9 +122,11 @@ pub fn draw(
             Constraint::Length(1),
         ])
         .split(inner);
-    draw_tab_bar(frame, rows[0], selected_tab);
+    let mut regions = draw_tab_bar(frame, rows[0], selected_tab);
     match selected_tab {
-        Tab::Overview => draw_overview(frame, rows[1], snapshot, data.logo_tick),
+        Tab::Overview => {
+            regions.extend(draw_overview(frame, rows[1], snapshot, data.logo_tick));
+        }
         Tab::Trends => draw_trends(frame, rows[1], history),
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
         Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
@@ -135,17 +137,44 @@ pub fn draw(
     } else {
         ""
     };
-    let footer = format!("1-5 panes  Tab/Left/Right tabs  q quit{scroll_hint}");
+    let footer = format!("1-5/click panes  Tab/Left/Right tabs  q quit{scroll_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
+    regions
 }
 
-fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) {
+/// Returns the tab for the clicked terminal cell, if it lies in a clickable region.
+pub fn tab_at(regions: &[(Rect, Tab)], x: u16, y: u16) -> Option<Tab> {
+    regions
+        .iter()
+        .find(|(area, _)| {
+            x >= area.x
+                && x < area.x.saturating_add(area.width)
+                && y >= area.y
+                && y < area.y.saturating_add(area.height)
+        })
+        .map(|(_, tab)| *tab)
+}
+
+fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) -> Vec<(Rect, Tab)> {
     let titles = ["Overview", "Trends", "Hardware", "Requests", "Log"];
     let mut spans = Vec::new();
+    let mut regions = Vec::new();
+    let mut x = area.x;
     for (index, title) in titles.iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled("  ", muted_style()));
+            x += 2;
         }
+        let width = title.chars().count() as u16 + 2;
+        regions.push((
+            Rect {
+                x,
+                y: area.y,
+                width,
+                height: 1,
+            },
+            Tab::ALL[index],
+        ));
         let style = if index == selected.index() {
             Style::default()
                 .fg(ORANGE)
@@ -155,11 +184,18 @@ fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) {
             base_style()
         };
         spans.push(Span::styled(format!(" {title} "), style));
+        x += width;
     }
     frame.render_widget(Paragraph::new(Line::from(spans)).style(base_style()), area);
+    regions
 }
 
-fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot, logo_tick: u64) {
+fn draw_overview(
+    frame: &mut Frame,
+    area: Rect,
+    snapshot: &Snapshot,
+    logo_tick: u64,
+) -> Vec<(Rect, Tab)> {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -182,9 +218,15 @@ fn draw_overview(frame: &mut Frame, area: Rect, snapshot: &Snapshot, logo_tick: 
     draw_memory(frame, bottom_columns[0], &snapshot.memory);
     draw_cpu(frame, bottom_columns[1], &snapshot.cpu);
     draw_logo(frame, rows[3], &snapshot.inference.state, logo_tick);
+    vec![
+        (columns[0], Tab::Trends),
+        (columns[1], Tab::Hardware),
+        (bottom_columns[0], Tab::Hardware),
+        (bottom_columns[1], Tab::Hardware),
+    ]
 }
 
-fn draw_logo(frame: &mut Frame, area: Rect, state: &str, tick: u64) {
+fn draw_logo(frame: &mut Frame, area: Rect, state: &InferenceState, tick: u64) {
     let logo_width = KEYHOLE_LOGO
         .iter()
         .map(|line| line.chars().count() as u16)
@@ -225,7 +267,7 @@ fn draw_logo(frame: &mut Frame, area: Rect, state: &str, tick: u64) {
     frame.render_widget(logo, columns[1]);
 }
 
-fn logo_highlights(state: &str, tick: u64) -> Vec<(usize, usize, Color)> {
+fn logo_highlights(state: &InferenceState, tick: u64) -> Vec<(usize, usize, Color)> {
     let mut positions = Vec::new();
     for (row, line) in KEYHOLE_LOGO.iter().enumerate() {
         for (column, character) in line.chars().enumerate() {
@@ -241,7 +283,7 @@ fn logo_highlights(state: &str, tick: u64) -> Vec<(usize, usize, Color)> {
     let position_count = positions.len() as u64;
     let highlight_count = position_count.min(3);
     match state {
-        "Reading" | "Writing" | "Looking at pictures" => {
+        InferenceState::Reading | InferenceState::Writing | InferenceState::LookingAtPictures => {
             let head = tick % position_count;
             let colors = [LOGO_WHITE, LOGO_TAIL, LOGO_TAIL_FADE];
             (0..highlight_count)
@@ -252,7 +294,7 @@ fn logo_highlights(state: &str, tick: u64) -> Vec<(usize, usize, Color)> {
                 })
                 .collect()
         }
-        "Ready" | "Idle" if tick >= 12 && tick % 12 < 3 => {
+        InferenceState::Ready | InferenceState::Idle if tick >= 12 && tick % 12 < 3 => {
             let wave = tick / 12;
             let start = ((wave % position_count) * 37 + 11) % position_count;
             (0..highlight_count)
@@ -345,23 +387,30 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
         .border_style(border_style());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let state_style = if matches!(status.state.as_str(), "Offline" | "Error") {
-        Style::default().fg(RED).bg(BACKGROUND)
-    } else if status.state == "Writing" {
-        Style::default().fg(GREEN).bg(BACKGROUND)
+    let state_style = match status.state {
+        InferenceState::Offline | InferenceState::Error => {
+            Style::default().fg(RED).bg(BACKGROUND)
+        }
+        InferenceState::Writing => Style::default().fg(GREEN).bg(BACKGROUND),
+        _ => Style::default().fg(CYAN).bg(BACKGROUND),
+    };
+    let info_rows = if inner.height >= 6 {
+        4
+    } else if inner.height >= 4 {
+        2
     } else {
-        Style::default().fg(CYAN).bg(BACKGROUND)
+        1
     };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(info_rows),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
         .split(inner);
-    let (tokens_label, tokens_value, tokens_ratio) = match status.state.as_str() {
-        "Reading" => {
+    let (tokens_label, tokens_value, tokens_ratio) = match status.state {
+        InferenceState::Reading => {
             let total = status.reading_total.or(status.prompt_tokens);
             (
                 "Tokens / context",
@@ -369,7 +418,7 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
                 memory_ratio(status.tokens, total),
             )
         }
-        "Writing" => {
+        InferenceState::Writing => {
             let limit = estimated_output_limit(status);
             if let Some(limit) = limit {
                 (
@@ -398,15 +447,16 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             )
         }
     };
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("State: ".to_string(), muted_style()),
-            Span::styled(status.state.clone(), state_style),
+            Span::styled(status.state.as_str(), state_style),
         ]),
         labeled("Model", status.model.clone()),
         labeled("Throughput", format_rate(status.tok_per_sec)),
         labeled(tokens_label, tokens_value),
     ];
+    lines.truncate(info_rows as usize);
     frame.render_widget(
         Paragraph::new(lines)
             .style(base_style())
@@ -853,12 +903,12 @@ fn centered_area(area: Rect, max_width: u16, max_height: u16) -> Rect {
     }
 }
 
-fn inference_gauge_color(state: &str) -> Color {
+fn inference_gauge_color(state: &InferenceState) -> Color {
     match state {
-        "Reading" => CYAN,
-        "Writing" => GREEN,
-        "Looking at pictures" => YELLOW,
-        "Offline" | "Error" => RED,
+        InferenceState::Reading => CYAN,
+        InferenceState::Writing => GREEN,
+        InferenceState::LookingAtPictures => YELLOW,
+        InferenceState::Offline | InferenceState::Error => RED,
         _ => MUTED,
     }
 }
@@ -1114,15 +1164,56 @@ mod tests {
     }
 
     #[test]
+    fn inference_panel_truncates_info_rows_on_small_heights() {
+        let status = InferenceStatus {
+            state: InferenceState::Reading,
+            model: "keyhole-model".to_string(),
+            tokens: Some(50),
+            context: Some(4096),
+            prompt_tokens: Some(200),
+            reading_total: Some(100),
+            tok_per_sec: Some(20.0),
+            requests: Some(3),
+            ..Default::default()
+        };
+
+        let backend = TestBackend::new(60, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_inference(frame, Rect::new(0, 0, 60, 12), &status))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("State:"));
+        assert!(content.contains("Model"));
+        assert!(content.contains("Throughput"));
+        assert!(content.contains("Tokens / context"));
+
+        let backend = TestBackend::new(60, 5);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_inference(frame, Rect::new(0, 0, 60, 5), &status))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("State:"));
+        assert!(!content.contains("Model"));
+        assert!(!content.contains("Throughput"));
+    }
+
+    #[test]
     fn inference_gauge_color_follows_the_state() {
-        assert_eq!(inference_gauge_color("Reading"), CYAN);
-        assert_eq!(inference_gauge_color("Writing"), GREEN);
-        assert_eq!(inference_gauge_color("Looking at pictures"), YELLOW);
-        assert_eq!(inference_gauge_color("Offline"), RED);
-        assert_eq!(inference_gauge_color("Error"), RED);
-        assert_eq!(inference_gauge_color("Ready"), MUTED);
-        assert_eq!(inference_gauge_color("Idle"), MUTED);
-        assert_eq!(inference_gauge_color("Starting"), MUTED);
+        assert_eq!(inference_gauge_color(&InferenceState::Reading), CYAN);
+        assert_eq!(inference_gauge_color(&InferenceState::Writing), GREEN);
+        assert_eq!(
+            inference_gauge_color(&InferenceState::LookingAtPictures),
+            YELLOW
+        );
+        assert_eq!(inference_gauge_color(&InferenceState::Offline), RED);
+        assert_eq!(inference_gauge_color(&InferenceState::Error), RED);
+        assert_eq!(inference_gauge_color(&InferenceState::Ready), MUTED);
+        assert_eq!(inference_gauge_color(&InferenceState::Idle), MUTED);
+        assert_eq!(inference_gauge_color(&InferenceState::Starting), MUTED);
     }
 
     #[test]
@@ -1329,7 +1420,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
             inference: InferenceStatus {
-                state: "Reading".into(),
+                state: InferenceState::Reading,
                 tokens: Some(50),
                 context: Some(4096),
                 prompt_tokens: Some(200),
@@ -1378,7 +1469,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
             inference: InferenceStatus {
-                state: "Writing".into(),
+                state: InferenceState::Writing,
                 tokens: Some(80),
                 context: Some(4096),
                 ..InferenceStatus::default()
@@ -1425,7 +1516,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
             inference: InferenceStatus {
-                state: "Writing".into(),
+                state: InferenceState::Writing,
                 tokens: Some(50),
                 context: Some(200),
                 prompt_tokens: Some(100),
@@ -1577,7 +1668,9 @@ mod tests {
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| draw_logo(frame, Rect::new(0, 0, 100, 6), "Reading", 0))
+            .draw(|frame| {
+                draw_logo(frame, Rect::new(0, 0, 100, 6), &InferenceState::Reading, 0)
+            })
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -1589,15 +1682,15 @@ mod tests {
 
     #[test]
     fn busy_logo_highlight_moves_as_a_fading_comet() {
-        let first = logo_highlights("Reading", 0);
-        let second = logo_highlights("Writing", 1);
+        let first = logo_highlights(&InferenceState::Reading, 0);
+        let second = logo_highlights(&InferenceState::Writing, 1);
         assert_eq!(first.len(), 3);
         assert_eq!(second.len(), 3);
         assert_ne!(first, second);
         assert_eq!(first[0].2, LOGO_WHITE);
         assert_eq!(first[1].2, LOGO_TAIL);
         assert_eq!(first[2].2, LOGO_TAIL_FADE);
-        assert!(!logo_highlights("Looking at pictures", 1).is_empty());
+        assert!(!logo_highlights(&InferenceState::LookingAtPictures, 1).is_empty());
         for &(row, column, _) in first.iter().chain(second.iter()) {
             let character = KEYHOLE_LOGO[row].chars().nth(column).unwrap();
             assert!(!character.is_whitespace());
@@ -1606,20 +1699,94 @@ mod tests {
 
     #[test]
     fn idle_logo_sparkles_as_a_three_character_wave() {
-        assert!(logo_highlights("Ready", 0).is_empty());
-        assert!(logo_highlights("Ready", 1).is_empty());
-        assert_eq!(logo_highlights("Ready", 12).len(), 3);
-        assert_eq!(logo_highlights("Ready", 13).len(), 3);
-        assert_eq!(logo_highlights("Ready", 14).len(), 3);
-        assert!(logo_highlights("Ready", 15).is_empty());
-        assert_eq!(logo_highlights("Idle", 24).len(), 3);
-        assert!(logo_highlights("Starting", 12).is_empty());
+        assert!(logo_highlights(&InferenceState::Ready, 0).is_empty());
+        assert!(logo_highlights(&InferenceState::Ready, 1).is_empty());
+        assert_eq!(logo_highlights(&InferenceState::Ready, 12).len(), 3);
+        assert_eq!(logo_highlights(&InferenceState::Ready, 13).len(), 3);
+        assert_eq!(logo_highlights(&InferenceState::Ready, 14).len(), 3);
+        assert!(logo_highlights(&InferenceState::Ready, 15).is_empty());
+        assert_eq!(logo_highlights(&InferenceState::Idle, 24).len(), 3);
+        assert!(logo_highlights(&InferenceState::Starting, 12).is_empty());
 
-        let idle = logo_highlights("Idle", 12);
+        let idle = logo_highlights(&InferenceState::Idle, 12);
         for &(row, column, color) in idle.iter() {
             assert_eq!(color, LOGO_WHITE);
             let character = KEYHOLE_LOGO[row].chars().nth(column).unwrap();
             assert!(!character.is_whitespace());
         }
+    }
+
+    fn overview_regions() -> Vec<(Rect, Tab)> {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut regions = Vec::new();
+        terminal
+            .draw(|frame| {
+                regions = draw(
+                    frame,
+                    &Snapshot::default(),
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        log_scroll: 0,
+                        logo_tick: 0,
+                    },
+                    Tab::Overview,
+                );
+            })
+            .unwrap();
+        regions
+    }
+
+    #[test]
+    fn tab_bar_titles_are_clickable() {
+        let regions = overview_regions();
+        for tab in Tab::ALL {
+            let (area, _) = regions
+                .iter()
+                .find(|(area, candidate)| *candidate == tab && area.height == 1)
+                .unwrap();
+            assert_eq!(tab_at(&regions, area.x, area.y), Some(tab));
+            assert_eq!(
+                tab_at(&regions, area.x + area.width - 1, area.y),
+                Some(tab)
+            );
+        }
+        assert_eq!(tab_at(&regions, 0, 0), None);
+    }
+
+    #[test]
+    fn overview_panes_open_detail_tabs() {
+        let regions = overview_regions();
+        let panes: Vec<(Rect, Tab)> = regions
+            .iter()
+            .copied()
+            .filter(|(area, _)| area.height > 1)
+            .collect();
+        assert_eq!(
+            panes.iter().filter(|(_, tab)| *tab == Tab::Hardware).count(),
+            3
+        );
+        assert_eq!(
+            panes.iter().filter(|(_, tab)| *tab == Tab::Trends).count(),
+            1
+        );
+        let (gpu, _) = panes
+            .iter()
+            .find(|(_, tab)| *tab == Tab::Hardware)
+            .unwrap();
+        assert_eq!(
+            tab_at(&regions, gpu.x + 1, gpu.y + 1),
+            Some(Tab::Hardware)
+        );
+        let (inference, _) = panes
+            .iter()
+            .find(|(_, tab)| *tab == Tab::Trends)
+            .unwrap();
+        assert_eq!(
+            tab_at(&regions, inference.x + 1, inference.y + 1),
+            Some(Tab::Trends)
+        );
     }
 }

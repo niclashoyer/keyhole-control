@@ -1,7 +1,18 @@
-use crate::model::{InferenceStatus, RequestRecord};
+use crate::model::{InferenceState, InferenceStatus, RequestRecord};
 use regex::Regex;
 
 const MAX_REQUESTS: usize = 50;
+
+/// Maps full serving names to short model codes.
+///
+/// FIXME: hardcoded for now; this should eventually be provided properly
+/// by the keyhole CLI instead.
+fn short_model_code(name: &str) -> String {
+    match name {
+        "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S" => "nemochonk-gsq-iq3s".to_string(),
+        _ => name.to_string(),
+    }
+}
 
 struct LogPatterns {
     loaded: Regex,
@@ -42,7 +53,6 @@ pub struct LogParser {
     status: InferenceStatus,
     patterns: LogPatterns,
     requests: Vec<RequestRecord>,
-    model_code: Option<String>,
     context_override: Option<u64>,
 }
 
@@ -52,15 +62,8 @@ impl LogParser {
             status: InferenceStatus::default(),
             patterns: LogPatterns::new(),
             requests: Vec::new(),
-            model_code: None,
             context_override: None,
         }
-    }
-
-    pub fn with_model_code(mut self, model_code: String) -> Self {
-        self.status.model = model_code.clone();
-        self.model_code = Some(model_code);
-        self
     }
 
     pub fn with_context(mut self, context: u64) -> Self {
@@ -83,7 +86,6 @@ impl LogParser {
             status,
             patterns,
             requests,
-            model_code,
             context_override,
         } = self;
         let found = if let Some(captures) = patterns.loaded.captures(line) {
@@ -92,11 +94,8 @@ impl LogParser {
             status.detail = line.into();
             true
         } else if let Some(captures) = patterns.serving.captures(line) {
-            status.state = "Ready".into();
-            status.model = match model_code {
-                Some(code) => code.clone(),
-                None => captures[1].to_string(),
-            };
+            status.state = InferenceState::Ready;
+            status.model = short_model_code(&captures[1]);
             status.context = (*context_override).or_else(|| {
                 patterns
                     .serving_context
@@ -113,7 +112,7 @@ impl LogParser {
         } else if let Some(captures) = patterns.now_write.captures(line) {
             let tokens = captures[1].parse::<u64>().ok();
             let seconds = captures[2].parse::<f64>().unwrap_or(0.0);
-            status.state = "Writing".into();
+            status.state = InferenceState::Writing;
             status.tokens = tokens;
             let rate = tokens.map(|count| count as f64 / seconds.max(0.01));
             status.tok_per_sec = rate;
@@ -125,7 +124,7 @@ impl LogParser {
             let tokens = captures[1].parse::<u64>().ok();
             let total = captures[2].parse::<u64>().ok();
             let seconds = captures[3].parse::<f64>().unwrap_or(0.0);
-            status.state = "Reading".into();
+            status.state = InferenceState::Reading;
             status.tokens = tokens;
             if status.prompt_tokens.is_none() {
                 status.prompt_tokens = total;
@@ -138,7 +137,7 @@ impl LogParser {
             status.detail = line.into();
             true
         } else if let Some(captures) = patterns.now_reading.captures(line) {
-            status.state = "Reading".into();
+            status.state = InferenceState::Reading;
             status.tokens = captures[1].parse::<u64>().ok();
             status.prompt_tokens = captures[2].parse::<u64>().ok();
             status.reading_total = None;
@@ -148,7 +147,7 @@ impl LogParser {
             status.detail = line.into();
             true
         } else if patterns.pictures.captures(line).is_some() {
-            status.state = "Looking at pictures".into();
+            status.state = InferenceState::LookingAtPictures;
             status.tok_per_sec = None;
             status.read_tok_per_sec = None;
             status.write_tok_per_sec = None;
@@ -184,7 +183,7 @@ impl LogParser {
             if requests.len() > MAX_REQUESTS {
                 requests.remove(0);
             }
-            status.state = "Idle".into();
+            status.state = InferenceState::Idle;
             status.tokens = written;
             status.tok_per_sec = tok_per_sec;
             status.read_tok_per_sec = read_tok_per_sec;
@@ -210,7 +209,7 @@ mod tests {
         let mut parser = LogParser::new();
         parser.push("serving keyhole-model on local context of 4096 tokens");
         let status = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
-        assert_eq!(status.state, "Writing");
+        assert_eq!(status.state, InferenceState::Writing);
         assert_eq!(status.model, "keyhole-model");
         assert_eq!(status.tok_per_sec, Some(40.0));
         assert_eq!(status.read_tok_per_sec, None);
@@ -222,7 +221,7 @@ mod tests {
     fn context_override_persists_across_log_updates() {
         let mut parser = LogParser::new().with_context(4096);
         let status = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
-        assert_eq!(status.state, "Writing");
+        assert_eq!(status.state, InferenceState::Writing);
         assert_eq!(status.context, Some(4096));
 
         let status = parser.push("now chatcmpl-1: written 160 in 4 s").unwrap();
@@ -238,7 +237,7 @@ mod tests {
             .unwrap();
         assert_eq!(status.experts_vram, Some(5161));
         assert_eq!(status.experts_ram, Some(1200));
-        assert_eq!(status.state, "Starting");
+        assert_eq!(status.state, InferenceState::Starting);
 
         let status = parser
             .push("serving keyhole-model on local context of 4096 tokens")
@@ -262,7 +261,7 @@ mod tests {
         let mut parser = LogParser::new();
         parser.push("now chatcmpl-1: reading 80 of 100 prompt tokens");
         let status = parser.push("now chatcmpl-1: read 40 of 80 in 2 s").unwrap();
-        assert_eq!(status.state, "Reading");
+        assert_eq!(status.state, InferenceState::Reading);
         assert_eq!(status.tok_per_sec, Some(20.0));
         assert_eq!(status.read_tok_per_sec, Some(20.0));
         assert_eq!(status.write_tok_per_sec, None);
@@ -280,12 +279,21 @@ mod tests {
     }
 
     #[test]
-    fn prefers_an_explicit_short_model_code() {
-        let mut parser = LogParser::new().with_model_code("nemochonk-gsq-iq3s".to_string());
+    fn serving_line_uses_short_model_code_when_known() {
+        let mut parser = LogParser::new();
         let status = parser
             .push("serving NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S on local context of 4096 tokens")
             .unwrap();
         assert_eq!(status.model, "nemochonk-gsq-iq3s");
+    }
+
+    #[test]
+    fn unknown_serving_name_falls_back_to_full_name() {
+        let mut parser = LogParser::new();
+        let status = parser
+            .push("serving some-other-model on local context of 4096 tokens")
+            .unwrap();
+        assert_eq!(status.model, "some-other-model");
     }
 
     #[test]
@@ -294,7 +302,7 @@ mod tests {
         parser.push("serving keyhole-model on local context of 4096 tokens");
         parser.push("now chatcmpl-1: reading 80 of 100 prompt tokens");
         let writing = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
-        assert_eq!(writing.state, "Writing");
+        assert_eq!(writing.state, InferenceState::Writing);
         assert_eq!(writing.model, "keyhole-model");
         assert_eq!(writing.tok_per_sec, Some(40.0));
 
@@ -304,7 +312,7 @@ mod tests {
                 "12:34:56".to_string(),
             )
             .unwrap();
-        assert_eq!(finished.state, "Idle");
+        assert_eq!(finished.state, InferenceState::Idle);
         assert_eq!(finished.model, "keyhole-model");
         assert_eq!(finished.tokens, Some(80));
         assert_eq!(finished.context, Some(4096));

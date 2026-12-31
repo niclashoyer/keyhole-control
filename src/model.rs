@@ -19,9 +19,43 @@ pub struct Snapshot {
     pub disk: DiskStatus,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum InferenceState {
+    Starting,
+    Ready,
+    Reading,
+    Writing,
+    LookingAtPictures,
+    Idle,
+    Offline,
+    Error,
+}
+
+impl InferenceState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Ready => "Ready",
+            Self::Reading => "Reading",
+            Self::Writing => "Writing",
+            Self::LookingAtPictures => "Looking at pictures",
+            Self::Idle => "Idle",
+            Self::Offline => "Offline",
+            Self::Error => "Error",
+        }
+    }
+}
+
+impl Default for InferenceState {
+    fn default() -> Self {
+        Self::Starting
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InferenceStatus {
-    pub state: String,
+    pub state: InferenceState,
     pub model: String,
     pub tok_per_sec: Option<f64>,
     pub read_tok_per_sec: Option<f64>,
@@ -40,7 +74,7 @@ pub struct InferenceStatus {
 impl Default for InferenceStatus {
     fn default() -> Self {
         Self {
-            state: "Starting".into(),
+            state: InferenceState::Starting,
             model: "-".into(),
             tok_per_sec: None,
             read_tok_per_sec: None,

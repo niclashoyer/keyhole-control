@@ -1,10 +1,12 @@
 use std::{
     io::{BufRead, BufReader, Read},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender},
+    sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
 };
+
+const LOG_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 pub struct LaunchConfig {
@@ -38,13 +40,13 @@ pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, Receiver<String>)
         return Err("Could not capture Keyhole output".into());
     };
 
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(LOG_CHANNEL_CAPACITY);
     forward_output(stdout, sender.clone());
     forward_output(stderr, sender);
     Ok((KeyholeProcess { child }, receiver))
 }
 
-fn forward_output<R>(output: R, sender: Sender<String>)
+fn forward_output<R>(output: R, sender: SyncSender<String>)
 where
     R: Read + Send + 'static,
 {

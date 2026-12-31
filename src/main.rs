@@ -10,14 +10,17 @@ mod ui;
 
 use anyhow::{anyhow, bail, Result};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers, MouseButton,
+        MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use history::History;
 use inference::LogParser;
 use keyhole::LaunchConfig;
-use model::{utc_timestamp_now, InferenceStatus, LogEntry, Snapshot};
+use model::{utc_timestamp_now, InferenceState, InferenceStatus, LogEntry, Snapshot};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -35,6 +38,7 @@ use std::{
 use sysinfo::{System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_LOG_LINES: usize = 200;
 
 #[derive(Clone)]
@@ -76,7 +80,7 @@ fn parse_args() -> Result<Option<Config>> {
                 if seconds <= 0.0 || !seconds.is_finite() {
                     bail!("Poll interval must be a positive number");
                 }
-                poll_interval = Duration::from_secs_f64(seconds);
+                poll_interval = Duration::from_secs_f64(seconds).max(MIN_POLL_INTERVAL);
             }
             "--context" => {
                 let value = args
@@ -154,6 +158,7 @@ fn print_usage() {
 struct Collector {
     cpu_system: System,
     disk_reader: disk::DiskReader,
+    gpu_reader: gpu::GpuReader,
 }
 
 impl Collector {
@@ -164,6 +169,7 @@ impl Collector {
         Self {
             cpu_system,
             disk_reader: disk::DiskReader::new(),
+            gpu_reader: gpu::GpuReader::new(),
         }
     }
 
@@ -171,7 +177,7 @@ impl Collector {
         self.cpu_system.refresh_cpu_all();
         Snapshot {
             inference: InferenceStatus::default(),
-            gpu: gpu::read().unwrap_or_else(model::GpuStatus::unavailable),
+            gpu: self.gpu_reader.read().unwrap_or_else(model::GpuStatus::unavailable),
             memory: memory::read().unwrap_or_else(model::MemoryStatus::unavailable),
             cpu: cpu::read(&mut self.cpu_system).unwrap_or_else(model::CpuStatus::unavailable),
             disk: self
@@ -179,68 +185,6 @@ impl Collector {
                 .read()
                 .unwrap_or_else(model::DiskStatus::unavailable),
         }
-    }
-}
-
-fn is_auto_selected_nano(name: &str) -> bool {
-    let normalized: String = name
-        .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
-    matches!(
-        normalized.as_str(),
-        "nemochonk" | "nemochonknano" | "nemochonknano95ba7bpreview"
-    )
-}
-
-fn keyhole_model_code(args: &[String]) -> Option<String> {
-    let mut command = None;
-    let mut model = None;
-    let mut parse_flags = true;
-    let mut index = 0;
-
-    while index < args.len() {
-        let arg = &args[index];
-        if parse_flags && arg == "--" {
-            parse_flags = false;
-            index += 1;
-            continue;
-        }
-        if parse_flags && arg.starts_with('-') && arg != "-" {
-            let flag = arg.split('=').next().unwrap_or(arg);
-            let takes_value = matches!(
-                flag,
-                "--ctx"
-                    | "--port"
-                    | "--ram-gb"
-                    | "--presence-penalty"
-                    | "--repetition-penalty"
-                    | "--models"
-                    | "--from"
-            );
-            index += if takes_value && !arg.contains('=') {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if command.is_none() {
-            command = Some(arg.as_str());
-        } else if model.is_none() {
-            model = Some(arg.clone());
-        }
-        index += 1;
-    }
-
-    if matches!(
-        command,
-        Some("serve") | Some("run") | Some("start") | Some("up")
-    ) {
-        model.filter(|name| !is_auto_selected_nano(name))
-    } else {
-        None
     }
 }
 
@@ -254,7 +198,7 @@ fn run_tui(config: Config) -> Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -271,7 +215,7 @@ fn run_tui(config: Config) -> Result<()> {
 
     let cleanup_result: Result<()> = (|| {
         disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+        execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
         terminal.show_cursor()?;
         Ok(())
     })();
@@ -320,10 +264,6 @@ fn event_loop(
         log_parser = log_parser.with_context(context);
         log_status.context = Some(context);
     }
-    if let Some(code) = keyhole_model_code(&config.keyhole.args) {
-        log_parser = log_parser.with_model_code(code.clone());
-        log_status.model = code;
-    }
     let mut snapshot = Snapshot {
         inference: log_status.clone(),
         ..Snapshot::default()
@@ -334,20 +274,24 @@ fn event_loop(
     let mut logo_tick = 0_u64;
     let mut last_logo_frame = Instant::now();
 
-    terminal.draw(|frame| {
-        ui::draw(
-            frame,
-            &snapshot,
-            &history,
-            ui::TabData {
-                log_lines: log_lines.as_slice(),
-                requests: log_parser.requests(),
-                log_scroll,
-                logo_tick,
-            },
-            selected_tab,
-        )
-    })?;
+    let mut click_regions = {
+        let mut regions = Vec::new();
+        terminal.draw(|frame| {
+            regions = ui::draw(
+                frame,
+                &snapshot,
+                &history,
+                ui::TabData {
+                    log_lines: log_lines.as_slice(),
+                    requests: log_parser.requests(),
+                    log_scroll,
+                    logo_tick,
+                },
+                selected_tab,
+            );
+        })?;
+        regions
+    };
 
     while !terminate.load(Ordering::Relaxed) {
         let mut should_draw = false;
@@ -382,9 +326,11 @@ fn event_loop(
             should_draw = true;
         }
 
-        let animation_interval = match snapshot.inference.state.as_str() {
-            "Reading" | "Writing" | "Looking at pictures" => Some(Duration::from_millis(100)),
-            "Ready" | "Idle" => Some(Duration::from_millis(250)),
+        let animation_interval = match snapshot.inference.state {
+            InferenceState::Reading
+            | InferenceState::Writing
+            | InferenceState::LookingAtPictures => Some(Duration::from_millis(100)),
+            InferenceState::Ready | InferenceState::Idle => Some(Duration::from_millis(250)),
             _ => None,
         };
         if let Some(interval) = animation_interval {
@@ -399,54 +345,65 @@ fn event_loop(
         }
 
         if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Char('q') => break,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
-                    KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
-                    KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
-                    KeyCode::Up if selected_tab == ui::Tab::Log => {
-                        log_scroll = ui::clamp_log_scroll(
-                            log_scroll.saturating_add(1),
-                            log_lines.len(),
-                            log_page_size,
-                        );
+            match event::read()? {
+                Event::Key(key) => {
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                        KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
+                        KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
+                        KeyCode::Up if selected_tab == ui::Tab::Log => {
+                            log_scroll = ui::clamp_log_scroll(
+                                log_scroll.saturating_add(1),
+                                log_lines.len(),
+                                log_page_size,
+                            );
+                        }
+                        KeyCode::Down if selected_tab == ui::Tab::Log => {
+                            log_scroll = ui::clamp_log_scroll(
+                                log_scroll.saturating_sub(1),
+                                log_lines.len(),
+                                log_page_size,
+                            );
+                        }
+                        KeyCode::PageUp if selected_tab == ui::Tab::Log => {
+                            log_scroll = ui::clamp_log_scroll(
+                                log_scroll.saturating_add(log_page_size),
+                                log_lines.len(),
+                                log_page_size,
+                            );
+                        }
+                        KeyCode::PageDown if selected_tab == ui::Tab::Log => {
+                            log_scroll = ui::clamp_log_scroll(
+                                log_scroll.saturating_sub(log_page_size),
+                                log_lines.len(),
+                                log_page_size,
+                            );
+                        }
+                        KeyCode::Char(digit @ '1'..='9') => {
+                            if let Some(tab) = ui::Tab::from_digit(digit) {
+                                selected_tab = tab;
+                            }
+                        }
+                        _ => {}
                     }
-                    KeyCode::Down if selected_tab == ui::Tab::Log => {
-                        log_scroll = ui::clamp_log_scroll(
-                            log_scroll.saturating_sub(1),
-                            log_lines.len(),
-                            log_page_size,
-                        );
-                    }
-                    KeyCode::PageUp if selected_tab == ui::Tab::Log => {
-                        log_scroll = ui::clamp_log_scroll(
-                            log_scroll.saturating_add(log_page_size),
-                            log_lines.len(),
-                            log_page_size,
-                        );
-                    }
-                    KeyCode::PageDown if selected_tab == ui::Tab::Log => {
-                        log_scroll = ui::clamp_log_scroll(
-                            log_scroll.saturating_sub(log_page_size),
-                            log_lines.len(),
-                            log_page_size,
-                        );
-                    }
-                    KeyCode::Char(digit @ '1'..='9') => {
-                        if let Some(tab) = ui::Tab::from_digit(digit) {
+                    should_draw = true;
+                }
+                Event::Mouse(mouse) => {
+                    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                        if let Some(tab) = ui::tab_at(&click_regions, mouse.column, mouse.row) {
                             selected_tab = tab;
+                            should_draw = true;
                         }
                     }
-                    _ => {}
                 }
-                should_draw = true;
+                _ => {}
             }
         }
 
         if should_draw {
             terminal.draw(|frame| {
-                ui::draw(
+                click_regions = ui::draw(
                     frame,
                     &snapshot,
                     &history,
@@ -457,7 +414,7 @@ fn event_loop(
                         logo_tick,
                     },
                     selected_tab,
-                )
+                );
             })?;
         }
     }
@@ -466,12 +423,8 @@ fn event_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{keyhole_model_code, parse_context, write_log_replay};
+    use super::{parse_context, write_log_replay, MIN_POLL_INTERVAL};
     use crate::model::LogEntry;
-
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_string()).collect()
-    }
 
     #[test]
     fn parses_plain_and_suffixed_token_counts() {
@@ -487,6 +440,18 @@ mod tests {
             assert!(parse_context(value).is_err(), "accepted {value}");
         }
         assert!(parse_context(&format!("{}k", u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn poll_interval_is_clamped_to_a_minimum() {
+        assert_eq!(
+            std::time::Duration::from_secs_f64(0.05).max(MIN_POLL_INTERVAL),
+            MIN_POLL_INTERVAL
+        );
+        assert_eq!(
+            std::time::Duration::from_secs_f64(5.0).max(MIN_POLL_INTERVAL),
+            std::time::Duration::from_secs(5)
+        );
     }
 
     #[test]
@@ -514,45 +479,5 @@ mod tests {
         let mut output = Vec::new();
         write_log_replay(&mut output, &[]).unwrap();
         assert!(output.is_empty());
-    }
-
-    #[test]
-    fn extracts_explicit_keyhole_model_code() {
-        let arguments = args(&[
-            "serve",
-            "--port",
-            "9090",
-            "--faster-reading",
-            "--ctx",
-            "128k",
-            "nemochonk-gsq-iq3s",
-        ]);
-        assert_eq!(
-            keyhole_model_code(&arguments),
-            Some("nemochonk-gsq-iq3s".to_string())
-        );
-    }
-
-    #[test]
-    fn skips_flag_values_before_and_after_the_command() {
-        let arguments = args(&[
-            "--models",
-            "/tmp/models",
-            "serve",
-            "--ctx=128k",
-            "nemochonk-gsq-iq3s",
-            "--from",
-            "/tmp/other",
-        ]);
-        assert_eq!(
-            keyhole_model_code(&arguments),
-            Some("nemochonk-gsq-iq3s".to_string())
-        );
-    }
-
-    #[test]
-    fn auto_selected_nano_name_uses_the_serving_fallback() {
-        assert_eq!(keyhole_model_code(&args(&["serve", "nemochonk"])), None);
-        assert_eq!(keyhole_model_code(&args(&["serve"])), None);
     }
 }

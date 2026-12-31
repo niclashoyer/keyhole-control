@@ -1,7 +1,10 @@
 use crate::model::GpuStatus;
 
 #[cfg(windows)]
-use std::process::Command;
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 #[cfg(target_os = "linux")]
 use std::{
     fs,
@@ -34,18 +37,19 @@ pub fn read() -> Result<GpuStatus, String> {
 
     let selected = devices
         .iter()
-        .find(|(device_id, _)| device_id.eq_ignore_ascii_case("0x744c"))
-        .or_else(|| devices.first())
+        .max_by_key(|(_, device)| {
+            read_u64(&device.join("mem_info_vram_total")).unwrap_or(0)
+        })
         .cloned();
     let Some((device_id, device)) = selected else {
         return Err("No AMD GPU with memory sysfs metrics found".into());
     };
 
-    let name = if device_id.eq_ignore_ascii_case("0x744c") {
-        "AMD Radeon RX 7900 XT".into()
-    } else {
-        format!("AMD GPU ({device_id})")
-    };
+    let name = std::env::var("KEYHOLE_DASHBOARD_GPU_NAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| read_string(&device.join("product_name")))
+        .unwrap_or_else(|| format!("AMD GPU ({device_id})"));
     let vram_used = read_u64(&device.join("mem_info_vram_used"));
     let vram_total = read_u64(&device.join("mem_info_vram_total"));
     let gtt_used = read_u64(&device.join("mem_info_gtt_used"));
@@ -75,6 +79,20 @@ pub fn read() -> Result<GpuStatus, String> {
         link_width,
         error,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub struct GpuReader;
+
+#[cfg(target_os = "linux")]
+impl GpuReader {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn read(&mut self) -> Result<GpuStatus, String> {
+        read()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -189,7 +207,32 @@ fn parse_pp_dpm_sclk(text: &str) -> Option<f64> {
 }
 
 #[cfg(windows)]
-pub fn read() -> Result<GpuStatus, String> {
+pub struct GpuReader {
+    cached: Option<(Instant, GpuStatus)>,
+}
+
+#[cfg(windows)]
+impl GpuReader {
+    const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+    pub fn new() -> Self {
+        Self { cached: None }
+    }
+
+    pub fn read(&mut self) -> Result<GpuStatus, String> {
+        if let Some((instant, status)) = &self.cached {
+            if instant.elapsed() < Self::REFRESH_INTERVAL {
+                return Ok(status.clone());
+            }
+        }
+        let status = query()?;
+        self.cached = Some((Instant::now(), status.clone()));
+        Ok(status)
+    }
+}
+
+#[cfg(windows)]
+fn query() -> Result<GpuStatus, String> {
     let script = r#"
 $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon|AMD' } | Select-Object -First 1;
 if ($null -eq $gpu) { throw 'No AMD Radeon GPU found' };
@@ -270,8 +313,17 @@ $samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub fn read() -> Result<GpuStatus, String> {
-    Err("GPU metrics are not supported on this platform".into())
+pub struct GpuReader;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl GpuReader {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn read(&mut self) -> Result<GpuStatus, String> {
+        Err("GPU metrics are not supported on this platform".into())
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
