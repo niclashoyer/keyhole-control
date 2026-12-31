@@ -8,7 +8,10 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
+    widgets::{
+        Block, Borders, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
+        Wrap,
+    },
     Frame,
 };
 use std::collections::VecDeque;
@@ -605,7 +608,6 @@ fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
     let mut lines = vec![
         labeled("Read", format_rate_per_second(disk.read_mb_s, "MiB/s")),
         labeled("Write", format_rate_per_second(disk.write_mb_s, "MiB/s")),
-        labeled("Source", String::from("/proc/diskstats")),
     ];
     if let Some(error) = &disk.error {
         lines.push(labeled("Error", error.clone()));
@@ -681,24 +683,51 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
         .border_style(border_style());
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    if inner.height == 0 {
+    if inner.height == 0 || inner.width == 0 {
         return;
     }
 
     let page_size = inner.height as usize;
+    let scroll = clamp_log_scroll(scroll, lines.len(), page_size);
+    let start = lines.len().saturating_sub(page_size.saturating_add(scroll));
+    let show_scrollbar = lines.len() > page_size;
+    let text_area = Rect {
+        width: inner.width.saturating_sub(u16::from(show_scrollbar)),
+        ..inner
+    };
     let visible = if lines.is_empty() {
         vec![String::from("No Keyhole output yet")]
     } else {
-        let scroll = clamp_log_scroll(scroll, lines.len(), page_size);
-        let start = lines.len().saturating_sub(page_size.saturating_add(scroll));
         lines.iter().skip(start).take(page_size).cloned().collect()
     };
     frame.render_widget(
         Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>())
             .style(base_style())
             .wrap(Wrap { trim: false }),
-        inner,
+        text_area,
     );
+
+    if show_scrollbar {
+        let scrollbar_area = Rect {
+            x: inner.x.saturating_add(text_area.width),
+            width: 1,
+            ..inner
+        };
+        let mut scrollbar_state = ScrollbarState::new(lines.len())
+            .position(start)
+            .viewport_content_length(page_size);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .thumb_symbol("█")
+                .track_symbol(Some("│"))
+                .begin_symbol(Some("↑"))
+                .end_symbol(Some("↓"))
+                .style(muted_style())
+                .thumb_style(Style::default().fg(ORANGE).bg(BACKGROUND)),
+            scrollbar_area,
+            &mut scrollbar_state,
+        );
+    }
 }
 
 pub fn log_page_size(terminal_height: u16) -> usize {
@@ -1283,6 +1312,28 @@ mod tests {
         assert!(!rows.iter().any(|row| row.contains("line-09")));
         assert_eq!(log_page_size(12), 6);
         assert_eq!(clamp_log_scroll(99, 10, 6), 4);
+        assert!(rows.iter().any(|row| row.contains('█')));
+        assert!(rows.iter().any(|row| row.contains('│')));
+        assert!(rows.iter().any(|row| row.contains('↑')));
+        assert!(rows.iter().any(|row| row.contains('↓')));
+    }
+
+    #[test]
+    fn disk_io_omits_the_source_row() {
+        let backend = TestBackend::new(40, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_disk(frame, Rect::new(0, 0, 40, 8), &DiskStatus::default());
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let output: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(output.contains("Read"));
+        assert!(output.contains("Write"));
+        assert!(!output.contains("Source"));
+        assert!(!output.contains("/proc/diskstats"));
     }
 
     #[test]
