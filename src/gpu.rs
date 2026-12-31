@@ -1,0 +1,186 @@
+use crate::model::GpuStatus;
+
+#[cfg(windows)]
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[cfg(target_os = "linux")]
+pub fn read() -> Result<GpuStatus, String> {
+    let entries = fs::read_dir("/sys/class/drm")
+        .map_err(|error| format!("Cannot read DRM sysfs: {error}"))?;
+    let mut devices: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_card_name(&name) {
+            continue;
+        }
+        let device = entry.path().join("device");
+        if read_string(&device.join("vendor")).as_deref() != Some("0x1002") {
+            continue;
+        }
+        if device.join("mem_info_vram_used").exists() && device.join("mem_info_vram_total").exists()
+        {
+            let device_id = read_string(&device.join("device")).unwrap_or_default();
+            devices.push((device_id, device));
+        }
+    }
+
+    let selected = devices
+        .iter()
+        .find(|(device_id, _)| device_id.eq_ignore_ascii_case("0x744c"))
+        .or_else(|| devices.first())
+        .cloned();
+    let Some((device_id, device)) = selected else {
+        return Err("No AMD GPU with VRAM sysfs metrics found".into());
+    };
+
+    let name = if device_id.eq_ignore_ascii_case("0x744c") {
+        "AMD Radeon RX 7900 XT".into()
+    } else {
+        format!("AMD GPU ({device_id})")
+    };
+    let vram_used = read_u64(&device.join("mem_info_vram_used"));
+    let vram_total = read_u64(&device.join("mem_info_vram_total"));
+    let busy_percent = read_f64(&device.join("gpu_busy_percent"));
+    let (power_watts, temperature_c) = hwmon_metrics(&device);
+    let error = if vram_used.is_none() || vram_total.is_none() {
+        Some("VRAM metrics unavailable".into())
+    } else {
+        None
+    };
+    Ok(GpuStatus {
+        name,
+        vram_used,
+        vram_total,
+        busy_percent,
+        power_watts,
+        temperature_c,
+        error,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_card_name(name: &str) -> bool {
+    name.strip_prefix("card").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_string(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn read_u64(path: &Path) -> Option<u64> {
+    read_string(path).and_then(|text| text.parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn read_f64(path: &Path) -> Option<f64> {
+    read_string(path).and_then(|text| text.parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>) {
+    let mut power = read_f64(&device.join("power1_average")).map(|value| value / 1_000_000.0);
+    let mut temperature = read_f64(&device.join("temp1_input")).map(|value| value / 1000.0);
+    if let Ok(entries) = fs::read_dir(device.join("hwmon")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if power.is_none() {
+                power = read_f64(&path.join("power1_average")).map(|value| value / 1_000_000.0);
+            }
+            if temperature.is_none() {
+                temperature = read_f64(&path.join("temp1_input")).map(|value| value / 1000.0);
+            }
+        }
+    }
+    (power, temperature)
+}
+
+#[cfg(windows)]
+pub fn read() -> Result<GpuStatus, String> {
+    let script = r#"
+$gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Radeon|AMD' } | Select-Object -First 1;
+if ($null -eq $gpu) { throw 'No AMD Radeon GPU found' };
+$samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU Adapter Memory(*)\\Dedicated Memory Usage' -ErrorAction SilentlyContinue;
+[PSCustomObject]@{
+    Name = $gpu.Name;
+    Total = [uint64]$gpu.AdapterRAM;
+    Samples = @($samples.CounterSamples | ForEach-Object { [PSCustomObject]@{ Path = $_.Path; Value = [double]$_.CookedValue } });
+} | ConvertTo-Json -Compress
+"#;
+    let output = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|error| format!("Cannot run Windows GPU counters: {error}"))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if message.is_empty() {
+            "Windows GPU counter query failed".into()
+        } else {
+            message
+        });
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Invalid Windows GPU counter response: {error}"))?;
+    let name = value
+        .get("Name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("AMD GPU")
+        .to_string();
+    let total = value
+        .get("Total")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|total| *total > 0);
+    let samples = value
+        .get("Samples")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut busy: Option<f64> = None;
+    let mut used: Option<u64> = None;
+    for sample in samples {
+        let path = sample
+            .get("Path")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let number = sample.get("Value").and_then(serde_json::Value::as_f64);
+        if path.contains("Utilization Percentage") {
+            if let Some(number) = number {
+                busy = Some(busy.map_or(number, |current| current + number));
+            }
+        } else if path.contains("Dedicated Memory Usage") {
+            if let Some(number) = number {
+                used = Some((number * 1024.0 * 1024.0) as u64);
+            }
+        }
+    }
+    let error = if busy.is_none() && used.is_none() {
+        Some("GPU performance counters unavailable".into())
+    } else {
+        None
+    };
+    Ok(GpuStatus {
+        name,
+        vram_used: used,
+        vram_total: total,
+        busy_percent: busy.map(|value| value.clamp(0.0, 100.0)),
+        power_watts: None,
+        temperature_c: None,
+        error,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub fn read() -> Result<GpuStatus, String> {
+    Err("GPU metrics are not supported on this platform".into())
+}
