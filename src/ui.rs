@@ -709,7 +709,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
     let mut details = vec![
         labeled("Cores", cores),
         labeled(
-            "CPU power",
+            "Power",
             format_power(cpu.power_watts, cpu.power_limit_watts),
         ),
         labeled(
