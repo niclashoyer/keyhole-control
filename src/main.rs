@@ -41,6 +41,7 @@ const POLL_INTERVALS: [f64; 6] = [0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
 #[derive(Clone)]
 struct Config {
     poll_interval: Duration,
+    max_tokens: Option<u64>,
     keyhole: LaunchConfig,
 }
 
@@ -53,6 +54,7 @@ fn main() -> Result<()> {
 
 fn parse_args() -> Result<Option<Config>> {
     let mut poll_interval = DEFAULT_POLL_INTERVAL;
+    let mut max_tokens = None;
     let mut keyhole_executable = None;
     let mut keyhole_args = Vec::new();
     let mut args = env::args().skip(1);
@@ -77,6 +79,12 @@ fn parse_args() -> Result<Option<Config>> {
                 }
                 poll_interval = Duration::from_secs_f64(seconds);
             }
+            "--max-tokens" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--max-tokens requires a token count"))?;
+                max_tokens = Some(parse_token_count(&value)?);
+            }
             "--" => {
                 if keyhole_executable.is_none() {
                     bail!("--keyhole EXECUTABLE is required before --");
@@ -98,11 +106,31 @@ fn parse_args() -> Result<Option<Config>> {
     };
     Ok(Some(Config {
         poll_interval,
+        max_tokens,
         keyhole: LaunchConfig {
             executable,
             args: keyhole_args,
         },
     }))
+}
+
+fn parse_token_count(value: &str) -> Result<u64> {
+    let (digits, multiplier) = match value.as_bytes().last().copied() {
+        Some(b'k') | Some(b'K') => (&value[..value.len() - 1], 1024_u64),
+        Some(b'm') | Some(b'M') => (&value[..value.len() - 1], 1024_u64 * 1024),
+        Some(b'g') | Some(b'G') => (&value[..value.len() - 1], 1024_u64 * 1024 * 1024),
+        _ => (value, 1),
+    };
+    let number = digits
+        .parse::<u64>()
+        .map_err(|_| anyhow!("Invalid max tokens: {value}"))?;
+    let parsed = number
+        .checked_mul(multiplier)
+        .ok_or_else(|| anyhow!("Max tokens value is too large: {value}"))?;
+    if parsed == 0 {
+        bail!("Max tokens must be greater than zero");
+    }
+    Ok(parsed)
 }
 
 fn usage() -> &'static str {
@@ -111,6 +139,7 @@ fn usage() -> &'static str {
      Options:\n\
        --keyhole EXECUTABLE  Launch Keyhole and parse its CLI output (required)\n\
        --poll-interval SECS  Hardware refresh interval (default: 2)\n\
+       --max-tokens N       Writing gauge limit (e.g. 160, 128k, 2m)\n\
        -h, --help            Show this help\n\
      \n\
      Example:\n\
@@ -297,6 +326,10 @@ fn event_loop(
     let mut manual_collector = Collector::new();
     let mut log_parser = LogParser::new();
     let mut log_status = InferenceStatus::default();
+    if let Some(max_tokens) = config.max_tokens {
+        log_parser = log_parser.with_max_tokens(max_tokens);
+        log_status.max_tokens = Some(max_tokens);
+    }
     if let Some(code) = keyhole_model_code(&config.keyhole.args) {
         log_parser = log_parser.with_model_code(code.clone());
         log_status.model = code;
@@ -307,6 +340,7 @@ fn event_loop(
     };
     let mut history = History::default();
     let mut selected_tab = ui::Tab::Overview;
+    let mut log_scroll = 0;
     let mut paused = false;
     let mut current_interval = config.poll_interval;
 
@@ -318,6 +352,7 @@ fn event_loop(
             ui::TabData {
                 log_lines: log_lines.as_slice(),
                 requests: log_parser.requests(),
+                log_scroll,
             },
             selected_tab,
             paused,
@@ -327,12 +362,17 @@ fn event_loop(
 
     while !terminate.load(Ordering::Relaxed) {
         let mut should_draw = false;
+        let log_page_size = ui::log_page_size(terminal.size()?.height);
 
         while let Ok(line) = log_receiver.try_recv() {
             if log_lines.len() >= MAX_LOG_LINES {
                 log_lines.remove(0);
             }
             log_lines.push(line.clone());
+            if log_scroll > 0 {
+                log_scroll = log_scroll.saturating_add(1);
+            }
+            log_scroll = ui::clamp_log_scroll(log_scroll, log_lines.len(), log_page_size);
             if let Some(status) = log_parser.push(&line) {
                 log_status = status.clone();
                 snapshot.inference = status;
@@ -355,6 +395,34 @@ fn event_loop(
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
                     KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
+                    KeyCode::Up if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_add(1),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                    }
+                    KeyCode::Down if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_sub(1),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                    }
+                    KeyCode::PageUp if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_add(log_page_size),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                    }
+                    KeyCode::PageDown if selected_tab == ui::Tab::Log => {
+                        log_scroll = ui::clamp_log_scroll(
+                            log_scroll.saturating_sub(log_page_size),
+                            log_lines.len(),
+                            log_page_size,
+                        );
+                    }
                     KeyCode::Char(digit @ '1'..='9') => {
                         if let Some(tab) = ui::Tab::from_digit(digit) {
                             selected_tab = tab;
@@ -393,6 +461,7 @@ fn event_loop(
                     ui::TabData {
                         log_lines: log_lines.as_slice(),
                         requests: log_parser.requests(),
+                        log_scroll,
                     },
                     selected_tab,
                     paused,
@@ -421,11 +490,27 @@ fn change_poll_interval(current: Duration, step: isize) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use super::{change_poll_interval, keyhole_model_code, write_log_replay};
+    use super::{change_poll_interval, keyhole_model_code, parse_token_count, write_log_replay};
     use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_plain_and_suffixed_token_counts() {
+        assert_eq!(parse_token_count("160").unwrap(), 160);
+        assert_eq!(parse_token_count("128k").unwrap(), 131_072);
+        assert_eq!(parse_token_count("2M").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_token_count("1g").unwrap(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rejects_invalid_or_overflowing_token_counts() {
+        for value in ["0", "0k", "nope", "1.5k", "k", "-1"] {
+            assert!(parse_token_count(value).is_err(), "accepted {value}");
+        }
+        assert!(parse_token_count(&format!("{}k", u64::MAX)).is_err());
     }
 
     #[test]

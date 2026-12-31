@@ -51,7 +51,7 @@ pub fn read() -> Result<GpuStatus, String> {
     let gtt_used = read_u64(&device.join("mem_info_gtt_used"));
     let gtt_total = read_u64(&device.join("mem_info_gtt_total"));
     let busy_percent = read_f64(&device.join("gpu_busy_percent"));
-    let (power_watts, temperature_c, sclk_mhz) = hwmon_metrics(&device);
+    let (power_watts, power_limit_watts, temperature_c, sclk_mhz) = hwmon_metrics(&device);
     let link_speed = read_string(&device.join("link_speed"));
     let link_width = read_u64(&device.join("link_width"));
     let error = if vram_used.is_none() && gtt_used.is_none() {
@@ -67,6 +67,7 @@ pub fn read() -> Result<GpuStatus, String> {
         gtt_total,
         busy_percent,
         power_watts,
+        power_limit_watts,
         temperature_c,
         sclk_mhz,
         link_speed,
@@ -106,8 +107,9 @@ fn read_positive_f64(path: &Path) -> Option<f64> {
 }
 
 #[cfg(target_os = "linux")]
-fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
+fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
     let mut power = read_f64(&device.join("power1_average")).map(|value| value / 1_000_000.0);
+    let mut power_limit = read_f64(&device.join("power1_cap")).map(|value| value / 1_000_000.0);
     let mut temperature = read_f64(&device.join("temp1_input")).map(|value| value / 1000.0);
     let mut sclk_mhz =
         read_positive_f64(&device.join("freq1_input")).map(|value| value / 1_000_000.0);
@@ -116,6 +118,9 @@ fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
             let path = entry.path();
             if power.is_none() {
                 power = read_f64(&path.join("power1_average")).map(|value| value / 1_000_000.0);
+            }
+            if power_limit.is_none() {
+                power_limit = read_f64(&path.join("power1_cap")).map(|value| value / 1_000_000.0);
             }
             if temperature.is_none() {
                 temperature = read_f64(&path.join("temp1_input")).map(|value| value / 1000.0);
@@ -131,7 +136,7 @@ fn hwmon_metrics(device: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
             .as_deref()
             .and_then(parse_pp_dpm_sclk);
     }
-    (power, temperature, sclk_mhz)
+    (power, power_limit, temperature, sclk_mhz)
 }
 
 #[cfg(target_os = "linux")]
@@ -223,6 +228,7 @@ $samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU
         gtt_total: None,
         busy_percent: busy.map(|value| value.clamp(0.0, 100.0)),
         power_watts: None,
+        power_limit_watts: None,
         temperature_c: None,
         sclk_mhz: None,
         link_speed: None,

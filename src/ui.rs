@@ -87,6 +87,7 @@ fn border_style() -> Style {
 pub struct TabData<'a> {
     pub log_lines: &'a [String],
     pub requests: &'a [RequestRecord],
+    pub log_scroll: usize,
 }
 
 pub fn draw(
@@ -120,12 +121,17 @@ pub fn draw(
         Tab::Overview => draw_overview(frame, rows[1], snapshot),
         Tab::Trends => draw_trends(frame, rows[1], history),
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
-        Tab::Log => draw_log(frame, rows[1], data.log_lines),
+        Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
         Tab::Requests => draw_requests(frame, rows[1], data.requests),
     }
     let pause_action = if paused { "resume" } else { "pause" };
+    let scroll_hint = if selected_tab == Tab::Log {
+        "  Up/Down scroll"
+    } else {
+        ""
+    };
     let footer = format!(
-        "1-5 panes  Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit",
+        "1-5 panes  Tab/Left/Right tabs  Space {pause_action}  +/- interval {}s  r refresh  q quit{scroll_hint}",
         poll_interval.as_secs_f64()
     );
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
@@ -289,6 +295,42 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             Constraint::Min(1),
         ])
         .split(inner);
+    let (tokens_label, tokens_value, tokens_ratio) = match status.state.as_str() {
+        "Reading" => (
+            "Tokens / context",
+            format!(
+                "{} / {}",
+                format_count(status.tokens),
+                format_count(status.context)
+            ),
+            memory_ratio(status.tokens, status.context),
+        ),
+        "Writing" => {
+            let ratio = memory_ratio(status.tokens, status.max_tokens);
+            if ratio.is_some() {
+                (
+                    "Tokens / max",
+                    format!(
+                        "{} / {}",
+                        format_count(status.tokens),
+                        format_count(status.max_tokens)
+                    ),
+                    ratio,
+                )
+            } else {
+                ("Tokens written", format_count(status.tokens), None)
+            }
+        }
+        _ => (
+            "Tokens / context",
+            format!(
+                "{} / {}",
+                format_count(status.tokens),
+                format_count(status.context)
+            ),
+            None,
+        ),
+    };
     let lines = vec![
         Line::from(vec![
             Span::styled("State: ".to_string(), muted_style()),
@@ -296,14 +338,7 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
         ]),
         labeled("Model", status.model.clone()),
         labeled("Throughput", format_rate(status.tok_per_sec)),
-        labeled(
-            "Tokens / context",
-            format!(
-                "{} / {}",
-                format_count(status.tokens),
-                format_count(status.context)
-            ),
-        ),
+        labeled(tokens_label, tokens_value),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -311,12 +346,9 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             .wrap(Wrap { trim: false }),
         rows[0],
     );
-    render_gauge(
-        frame,
-        rows[1],
-        memory_ratio(status.tokens, status.context),
-        String::new(),
-    );
+    if tokens_ratio.is_some() {
+        render_gauge(frame, rows[1], tokens_ratio, String::new());
+    }
     let mut remaining = vec![labeled("Requests", format_count(status.requests))];
     if let Some(error) = &status.error {
         remaining.push(labeled("Error", error.clone()));
@@ -362,7 +394,10 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
     render_gauge(frame, rows[2], load_ratio, load_label);
 
     let mut details = vec![
-        labeled("Power", format_power(gpu.power_watts)),
+        labeled(
+            "Power",
+            format_power(gpu.power_watts, gpu.power_limit_watts),
+        ),
         labeled("Temperature", format_temperature(gpu.temperature_c)),
     ];
     if let Some(error) = &gpu.error {
@@ -426,7 +461,10 @@ fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         (None, None) => String::from("n/a"),
     };
     let mut details = vec![
-        labeled("Power", format_power(gpu.power_watts)),
+        labeled(
+            "Power",
+            format_power(gpu.power_watts, gpu.power_limit_watts),
+        ),
         labeled("Temperature", format_temperature(gpu.temperature_c)),
         labeled(
             "SCLK",
@@ -641,7 +679,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     frame.render_widget(table, area);
 }
 
-fn draw_log(frame: &mut Frame, area: Rect, lines: &[String]) {
+fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
     let block = Block::default()
         .title("Keyhole log")
         .borders(Borders::ALL)
@@ -653,21 +691,31 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[String]) {
         return;
     }
 
-    let tail = if lines.is_empty() {
+    let page_size = inner.height as usize;
+    let visible = if lines.is_empty() {
         vec![String::from("No Keyhole output yet")]
     } else {
-        lines
-            .iter()
-            .skip(lines.len().saturating_sub(inner.height as usize))
-            .cloned()
-            .collect()
+        let scroll = clamp_log_scroll(scroll, lines.len(), page_size);
+        let start = lines.len().saturating_sub(page_size.saturating_add(scroll));
+        lines.iter().skip(start).take(page_size).cloned().collect()
     };
     frame.render_widget(
-        Paragraph::new(tail.into_iter().map(Line::from).collect::<Vec<_>>())
+        Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>())
             .style(base_style())
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+pub fn log_page_size(terminal_height: u16) -> usize {
+    terminal_height
+        .min(MAX_DASHBOARD_HEIGHT)
+        .saturating_sub(6)
+        .max(1) as usize
+}
+
+pub fn clamp_log_scroll(scroll: usize, line_count: usize, page_size: usize) -> usize {
+    scroll.min(line_count.saturating_sub(page_size))
 }
 
 fn centered_area(area: Rect, max_width: u16, max_height: u16) -> Rect {
@@ -799,10 +847,13 @@ fn format_count(value: Option<u64>) -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
-fn format_power(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:.1} W"))
-        .unwrap_or_else(|| "n/a".into())
+fn format_power(value: Option<f64>, limit: Option<f64>) -> String {
+    match (value, limit) {
+        (Some(value), Some(limit)) => format!("{value:.1} W / {limit:.1} W limit"),
+        (Some(value), None) => format!("{value:.1} W"),
+        (None, Some(limit)) => format!("n/a / {limit:.1} W limit"),
+        (None, None) => "n/a".into(),
+    }
 }
 
 fn format_temperature(value: Option<f64>) -> String {
@@ -829,6 +880,7 @@ mod tests {
             TabData {
                 log_lines: lines,
                 requests: &[],
+                log_scroll: 0,
             },
             tab,
             false,
@@ -973,6 +1025,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &requests,
+                        log_scroll: 0,
                     },
                     Tab::Requests,
                     false,
@@ -1010,6 +1063,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        log_scroll: 0,
                     },
                     Tab::Trends,
                     false,
@@ -1043,6 +1097,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let snapshot = Snapshot {
             inference: InferenceStatus {
+                state: "Reading".into(),
                 tokens: Some(50),
                 context: Some(100),
                 ..InferenceStatus::default()
@@ -1058,6 +1113,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        log_scroll: 0,
                     },
                     Tab::Overview,
                     false,
@@ -1081,6 +1137,148 @@ mod tests {
         assert!(gauge_row.contains('━'));
         assert!(gauge_row.contains('─'));
         assert!(rows[tokens_row + 2].contains("Requests"));
+    }
+
+    #[test]
+    fn writing_shows_tokens_without_a_context_gauge() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let snapshot = Snapshot {
+            inference: InferenceStatus {
+                state: "Writing".into(),
+                tokens: Some(80),
+                context: Some(4096),
+                ..InferenceStatus::default()
+            },
+            ..Snapshot::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &snapshot,
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        log_scroll: 0,
+                    },
+                    Tab::Overview,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let tokens_row = rows
+            .iter()
+            .position(|row| row.contains("Tokens written: 80"))
+            .unwrap();
+        let gauge_row = &rows[tokens_row + 1];
+        assert!(!rows.iter().any(|row| row.contains("Tokens / context")));
+        assert!(!gauge_row.contains('━'));
+        assert!(!gauge_row.contains('─'));
+        assert!(!gauge_row.contains('╾'));
+    }
+
+    #[test]
+    fn writing_shows_a_gauge_when_max_tokens_is_configured() {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let snapshot = Snapshot {
+            inference: InferenceStatus {
+                state: "Writing".into(),
+                tokens: Some(80),
+                max_tokens: Some(160),
+                ..InferenceStatus::default()
+            },
+            ..Snapshot::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &snapshot,
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        log_scroll: 0,
+                    },
+                    Tab::Overview,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let tokens_row = rows
+            .iter()
+            .position(|row| row.contains("Tokens / max: 80 / 160"))
+            .unwrap();
+        let gauge_row = &rows[tokens_row + 1];
+        assert!(gauge_row.contains('━'));
+        assert!(gauge_row.contains('─'));
+        assert!(!rows.iter().any(|row| row.contains("Tokens written")));
+    }
+
+    #[test]
+    fn power_format_includes_the_configured_limit() {
+        assert_eq!(
+            format_power(Some(275.0), Some(282.0)),
+            "275.0 W / 282.0 W limit"
+        );
+        assert_eq!(format_power(Some(275.0), None), "275.0 W");
+        assert_eq!(format_power(None, Some(282.0)), "n/a / 282.0 W limit");
+    }
+
+    #[test]
+    fn log_tab_scrolls_to_older_lines() {
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let lines: Vec<String> = (0..10).map(|index| format!("line-{index:02}")).collect();
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &Snapshot::default(),
+                    &History::default(),
+                    TabData {
+                        log_lines: &lines,
+                        requests: &[],
+                        log_scroll: 2,
+                    },
+                    Tab::Log,
+                    false,
+                    Duration::from_secs(2),
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("line-02")));
+        assert!(rows.iter().any(|row| row.contains("line-07")));
+        assert!(!rows.iter().any(|row| row.contains("line-00")));
+        assert!(!rows.iter().any(|row| row.contains("line-09")));
+        assert_eq!(log_page_size(12), 6);
+        assert_eq!(clamp_log_scroll(99, 10, 6), 4);
     }
 
     #[test]

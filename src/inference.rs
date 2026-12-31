@@ -55,6 +55,11 @@ impl LogParser {
         self
     }
 
+    pub fn with_max_tokens(mut self, max_tokens: u64) -> Self {
+        self.status.max_tokens = Some(max_tokens);
+        self
+    }
+
     pub fn requests(&self) -> &[RequestRecord] {
         &self.requests
     }
@@ -166,6 +171,18 @@ mod tests {
         assert_eq!(status.tok_per_sec, Some(40.0));
         assert_eq!(status.read_tok_per_sec, None);
         assert_eq!(status.write_tok_per_sec, Some(40.0));
+    }
+
+    #[test]
+    fn max_tokens_override_persists_across_log_updates() {
+        let mut parser = LogParser::new().with_max_tokens(160);
+        let status = parser.push("now chatcmpl-1: written 80 in 2 s").unwrap();
+        assert_eq!(status.state, "Writing");
+        assert_eq!(status.max_tokens, Some(160));
+
+        let status = parser.push("now chatcmpl-1: written 160 in 4 s").unwrap();
+        assert_eq!(status.tokens, Some(160));
+        assert_eq!(status.max_tokens, Some(160));
     }
 
     #[test]
