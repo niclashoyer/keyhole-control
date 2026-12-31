@@ -17,7 +17,7 @@ use crossterm::{
 use history::History;
 use inference::LogParser;
 use keyhole::LaunchConfig;
-use model::{InferenceStatus, Snapshot};
+use model::{utc_timestamp_now, InferenceStatus, LogEntry, Snapshot};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
@@ -259,7 +259,7 @@ fn run_tui(config: Config) -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let mut log_lines = Vec::new();
+    let mut log_lines: Vec<LogEntry> = Vec::new();
     let result = event_loop(
         &mut terminal,
         &config,
@@ -282,13 +282,13 @@ fn run_tui(config: Config) -> Result<()> {
     Ok(())
 }
 
-fn write_log_replay(mut output: impl io::Write, lines: &[String]) -> io::Result<()> {
+fn write_log_replay(mut output: impl io::Write, lines: &[LogEntry]) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
     writeln!(output, "\nKeyhole log (buffered):")?;
-    for line in lines {
-        writeln!(output, "{line}")?;
+    for entry in lines {
+        writeln!(output, "{}", entry.line)?;
     }
     output.flush()
 }
@@ -298,7 +298,7 @@ fn event_loop(
     config: &Config,
     terminate: &Arc<AtomicBool>,
     log_receiver: mpsc::Receiver<String>,
-    log_lines: &mut Vec<String>,
+    log_lines: &mut Vec<LogEntry>,
 ) -> Result<()> {
     let poll_interval = config.poll_interval;
     let worker_terminate = Arc::clone(terminate);
@@ -351,15 +351,20 @@ fn event_loop(
         let log_page_size = ui::log_page_size(terminal.size()?.height);
 
         while let Ok(line) = log_receiver.try_recv() {
+            let entry = LogEntry {
+                timestamp: utc_timestamp_now(),
+                line,
+            };
+            let parsed_status = log_parser.push_at(&entry.line, entry.timestamp.clone());
             if log_lines.len() >= MAX_LOG_LINES {
                 log_lines.remove(0);
             }
-            log_lines.push(line.clone());
+            log_lines.push(entry);
             if log_scroll > 0 {
                 log_scroll = log_scroll.saturating_add(1);
             }
             log_scroll = ui::clamp_log_scroll(log_scroll, log_lines.len(), log_page_size);
-            if let Some(status) = log_parser.push(&line) {
+            if let Some(status) = parsed_status {
                 log_status = status.clone();
                 snapshot.inference = status;
                 history.update(&snapshot);
@@ -442,6 +447,7 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::{keyhole_model_code, parse_context, write_log_replay};
+    use crate::model::LogEntry;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -465,7 +471,16 @@ mod tests {
 
     #[test]
     fn log_replay_preserves_buffered_lines() {
-        let lines = vec!["first line".to_string(), "second line".to_string()];
+        let lines = vec![
+            LogEntry {
+                timestamp: "12:00:00".into(),
+                line: "first line".into(),
+            },
+            LogEntry {
+                timestamp: "12:00:01".into(),
+                line: "second line".into(),
+            },
+        ];
         let mut output = Vec::new();
         write_log_replay(&mut output, &lines).unwrap();
         assert_eq!(

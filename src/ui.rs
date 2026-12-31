@@ -1,7 +1,8 @@
 use crate::{
     history::History,
     model::{
-        CpuStatus, DiskStatus, GpuStatus, InferenceStatus, MemoryStatus, RequestRecord, Snapshot,
+        CpuStatus, DiskStatus, GpuStatus, InferenceStatus, LogEntry, MemoryStatus, RequestRecord,
+        Snapshot,
     },
 };
 use ratatui::{
@@ -88,7 +89,7 @@ fn border_style() -> Style {
 }
 
 pub struct TabData<'a> {
-    pub log_lines: &'a [String],
+    pub log_lines: &'a [LogEntry],
     pub requests: &'a [RequestRecord],
     pub log_scroll: usize,
 }
@@ -396,6 +397,7 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
             format_power(gpu.power_watts, gpu.power_limit_watts),
         ),
         labeled("Temperature", format_temperature(gpu.temperature_c)),
+        labeled("Fan", format_fan_rpm(gpu.fan_rpm)),
     ];
     if let Some(error) = &gpu.error {
         details.push(labeled("Error", error.clone()));
@@ -463,6 +465,7 @@ fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
             format_power(gpu.power_watts, gpu.power_limit_watts),
         ),
         labeled("Temperature", format_temperature(gpu.temperature_c)),
+        labeled("Fan", format_fan_rpm(gpu.fan_rpm)),
         labeled(
             "SCLK",
             gpu.sclk_mhz
@@ -638,6 +641,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
 
     let rows = requests.iter().rev().map(|request| {
         Row::new(vec![
+            request.timestamp.clone(),
             request.id.clone(),
             format_count(request.prompt_tokens),
             format_count(request.output_tokens),
@@ -654,6 +658,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     let table = Table::new(
         rows,
         [
+            Constraint::Length(10),
             Constraint::Min(12),
             Constraint::Length(8),
             Constraint::Length(8),
@@ -662,7 +667,15 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
         ],
     )
     .header(
-        Row::new(vec!["ID", "Prompt", "Output", "Seconds", "tok/s"]).style(
+        Row::new(vec![
+            "Time (UTC)",
+            "ID",
+            "Prompt",
+            "Output",
+            "Seconds",
+            "tok/s",
+        ])
+        .style(
             Style::default()
                 .fg(ORANGE)
                 .bg(BACKGROUND)
@@ -675,9 +688,9 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     frame.render_widget(table, area);
 }
 
-fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
+fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
     let block = Block::default()
-        .title("Keyhole log")
+        .title("Keyhole log (UTC)")
         .borders(Borders::ALL)
         .style(base_style())
         .border_style(border_style());
@@ -698,7 +711,12 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
     let visible = if lines.is_empty() {
         vec![String::from("No Keyhole output yet")]
     } else {
-        lines.iter().skip(start).take(page_size).cloned().collect()
+        lines
+            .iter()
+            .skip(start)
+            .take(page_size)
+            .map(|entry| format!("{} {}", entry.timestamp, entry.line))
+            .collect()
     };
     frame.render_widget(
         Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>())
@@ -713,7 +731,8 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
             width: 1,
             ..inner
         };
-        let mut scrollbar_state = ScrollbarState::new(lines.len())
+        let scrollbar_content_length = lines.len().saturating_sub(page_size).saturating_add(1);
+        let mut scrollbar_state = ScrollbarState::new(scrollbar_content_length)
             .position(start)
             .viewport_content_length(page_size);
         frame.render_stateful_widget(
@@ -721,7 +740,7 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) {
                 .thumb_symbol("█")
                 .track_symbol(Some("│"))
                 .begin_symbol(Some("↑"))
-                .end_symbol(Some("↓"))
+                .end_symbol(None)
                 .style(muted_style())
                 .thumb_style(Style::default().fg(ORANGE).bg(BACKGROUND)),
             scrollbar_area,
@@ -901,6 +920,12 @@ fn format_temperature(value: Option<f64>) -> String {
         .unwrap_or_else(|| "n/a".into())
 }
 
+fn format_fan_rpm(value: Option<u64>) -> String {
+    value
+        .map(|value| format!("{value} RPM"))
+        .unwrap_or_else(|| "n/a".into())
+}
+
 fn gib(bytes: u64) -> String {
     format!("{:.1} GiB", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
 }
@@ -910,13 +935,24 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
+    fn log_entries(lines: &[String]) -> Vec<LogEntry> {
+        lines
+            .iter()
+            .map(|line| LogEntry {
+                timestamp: String::from("12:00:00"),
+                line: line.clone(),
+            })
+            .collect()
+    }
+
     fn draw_test(frame: &mut Frame, tab: Tab, lines: &[String]) {
+        let log_lines = log_entries(lines);
         draw(
             frame,
             &Snapshot::default(),
             &History::default(),
             TabData {
-                log_lines: lines,
+                log_lines: &log_lines,
                 requests: &[],
                 log_scroll: 0,
             },
@@ -1017,7 +1053,8 @@ mod tests {
             .chunks(buffer.area.width as usize)
             .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
             .collect();
-        assert!(rows.iter().any(|row| row.contains("Keyhole log")));
+        assert!(rows.iter().any(|row| row.contains("Keyhole log (UTC)")));
+        assert!(rows.iter().any(|row| row.contains("12:00:00")));
         assert!(rows.iter().any(|row| row.contains("written 80 in 2 s")));
     }
 
@@ -1038,6 +1075,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let requests = vec![
             RequestRecord {
+                timestamp: String::from("12:34:56"),
                 id: String::from("chatcmpl-1"),
                 prompt_tokens: Some(100),
                 output_tokens: Some(80),
@@ -1045,6 +1083,7 @@ mod tests {
                 tok_per_sec: Some(40.0),
             },
             RequestRecord {
+                timestamp: String::from("12:34:56"),
                 id: String::from("chatcmpl-2"),
                 prompt_tokens: Some(50),
                 output_tokens: Some(20),
@@ -1075,6 +1114,8 @@ mod tests {
             .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
             .collect();
         assert!(rows.iter().any(|row| row.contains("Recent requests")));
+        assert!(rows.iter().any(|row| row.contains("Time (UTC)")));
+        assert!(rows.iter().any(|row| row.contains("12:34:56")));
         assert!(rows.iter().any(|row| row.contains("chatcmpl-2")));
         assert!(rows.iter().any(|row| row.contains("40.0")));
     }
@@ -1264,6 +1305,12 @@ mod tests {
     }
 
     #[test]
+    fn fan_format_uses_rpm() {
+        assert_eq!(format_fan_rpm(Some(1441)), "1441 RPM");
+        assert_eq!(format_fan_rpm(None), "n/a");
+    }
+
+    #[test]
     fn power_format_includes_the_configured_limit() {
         assert_eq!(
             format_power(Some(275.0), Some(282.0)),
@@ -1284,6 +1331,7 @@ mod tests {
         let backend = TestBackend::new(100, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         let lines: Vec<String> = (0..10).map(|index| format!("line-{index:02}")).collect();
+        let lines = log_entries(&lines);
         terminal
             .draw(|frame| {
                 draw(
@@ -1315,7 +1363,23 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains('█')));
         assert!(rows.iter().any(|row| row.contains('│')));
         assert!(rows.iter().any(|row| row.contains('↑')));
-        assert!(rows.iter().any(|row| row.contains('↓')));
+    }
+
+    #[test]
+    fn log_scrollbar_reaches_bottom_at_latest_lines() {
+        let backend = TestBackend::new(20, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let lines: Vec<String> = (0..10).map(|index| format!("line-{index:02}")).collect();
+        let lines = log_entries(&lines);
+        terminal
+            .draw(|frame| draw_log(frame, Rect::new(0, 0, 20, 8), &lines, 0))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let x = buffer.area.width - 2;
+        let y = buffer.area.height - 2;
+        let cell = &buffer.content[(y * buffer.area.width + x) as usize];
+        assert_eq!(cell.symbol(), "█");
     }
 
     #[test]

@@ -1,3 +1,15 @@
+use chrono::Utc;
+
+pub fn utc_timestamp_now() -> String {
+    Utc::now().format("%H:%M:%S").to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub line: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub inference: InferenceStatus,
@@ -44,6 +56,7 @@ impl Default for InferenceStatus {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestRecord {
+    pub timestamp: String,
     pub id: String,
     pub prompt_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -62,6 +75,7 @@ pub struct GpuStatus {
     pub power_watts: Option<f64>,
     pub power_limit_watts: Option<f64>,
     pub temperature_c: Option<f64>,
+    pub fan_rpm: Option<u64>,
     pub sclk_mhz: Option<f64>,
     pub link_speed: Option<String>,
     pub link_width: Option<u64>,
@@ -80,6 +94,7 @@ impl Default for GpuStatus {
             power_watts: None,
             power_limit_watts: None,
             temperature_c: None,
+            fan_rpm: None,
             sclk_mhz: None,
             link_speed: None,
             link_width: None,

@@ -70,7 +70,12 @@ impl LogParser {
         &self.requests
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, line: &str) -> Option<InferenceStatus> {
+        self.push_at(line, crate::model::utc_timestamp_now())
+    }
+
+    pub fn push_at(&mut self, line: &str, timestamp: String) -> Option<InferenceStatus> {
         let Self {
             status,
             patterns,
@@ -149,6 +154,7 @@ impl LogParser {
             let written = captures[6].parse::<u64>().ok();
             let tok_per_sec = captures[8].parse::<f64>().ok();
             requests.push(RequestRecord {
+                timestamp,
                 id: captures[1].to_string(),
                 prompt_tokens: prompt,
                 output_tokens: written,
@@ -246,7 +252,10 @@ mod tests {
         assert_eq!(writing.tok_per_sec, Some(40.0));
 
         let finished = parser
-            .push("chatcmpl-1: 100 prompt tokens, 20 kept, 80 run in 4 s = 20 tok/s; 80 written in 2 s = 40 tok/s; finish_reason stop")
+            .push_at(
+                "chatcmpl-1: 100 prompt tokens, 20 kept, 80 run in 4 s = 20 tok/s; 80 written in 2 s = 40 tok/s; finish_reason stop",
+                "12:34:56".to_string(),
+            )
             .unwrap();
         assert_eq!(finished.state, "Idle");
         assert_eq!(finished.model, "keyhole-model");
@@ -259,6 +268,7 @@ mod tests {
         assert_eq!(finished.write_tok_per_sec, Some(40.0));
         assert_eq!(parser.requests().len(), 1);
         let request = &parser.requests()[0];
+        assert_eq!(request.timestamp, "12:34:56");
         assert_eq!(request.id, "chatcmpl-1");
         assert_eq!(request.prompt_tokens, Some(100));
         assert_eq!(request.output_tokens, Some(80));

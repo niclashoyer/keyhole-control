@@ -52,6 +52,7 @@ pub fn read() -> Result<GpuStatus, String> {
     let gtt_total = read_u64(&device.join("mem_info_gtt_total"));
     let busy_percent = read_f64(&device.join("gpu_busy_percent"));
     let (power_watts, power_limit_watts, temperature_c, sclk_mhz) = hwmon_metrics(&device);
+    let fan_rpm = read_fan_rpm(&device);
     let (link_speed, link_width) = pcie_metrics(&device);
     let error = if vram_used.is_none() && gtt_used.is_none() {
         Some("GPU memory metrics unavailable".into())
@@ -68,6 +69,7 @@ pub fn read() -> Result<GpuStatus, String> {
         power_watts,
         power_limit_watts,
         temperature_c,
+        fan_rpm,
         sclk_mhz,
         link_speed,
         link_width,
@@ -98,6 +100,27 @@ fn read_u64(path: &Path) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn read_f64(path: &Path) -> Option<f64> {
     read_string(path).and_then(|text| text.parse().ok())
+}
+
+#[cfg(target_os = "linux")]
+fn read_fan_rpm(device: &Path) -> Option<u64> {
+    let mut directories = vec![device.to_path_buf()];
+    if let Ok(entries) = fs::read_dir(device.join("hwmon")) {
+        directories.extend(entries.flatten().map(|entry| entry.path()));
+    }
+
+    directories.iter().find_map(|directory| {
+        let mut entries: Vec<_> = fs::read_dir(directory).ok()?.flatten().collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        entries.into_iter().find_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("fan") && name.ends_with("_input") {
+                read_u64(&entry.path())
+            } else {
+                None
+            }
+        })
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -238,6 +261,7 @@ $samples = Get-Counter -Counter '\\GPU Engine(*)\\Utilization Percentage','\\GPU
         power_watts: None,
         power_limit_watts: None,
         temperature_c: None,
+        fan_rpm: None,
         sclk_mhz: None,
         link_speed: None,
         link_width: None,
@@ -252,7 +276,7 @@ pub fn read() -> Result<GpuStatus, String> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{parse_pp_dpm_sclk, pcie_metrics};
+    use super::{parse_pp_dpm_sclk, pcie_metrics, read_fan_rpm};
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -268,9 +292,9 @@ mod tests {
         assert_eq!(parse_pp_dpm_sclk("1: invalidMhz *\n"), None);
     }
 
-    fn pcie_fixture(name: &str) -> PathBuf {
+    fn sensor_fixture(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "keyhole-dashboard-pcie-{name}-{}",
+            "keyhole-dashboard-sensor-{name}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
@@ -279,8 +303,25 @@ mod tests {
     }
 
     #[test]
+    fn reads_fan_rpm_from_standard_hwmon_files() {
+        let device = sensor_fixture("fan");
+        let hwmon = device.join("hwmon/hwmon1");
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::write(hwmon.join("fan1_input"), "1441\n").unwrap();
+        assert_eq!(read_fan_rpm(&device), Some(1441));
+        fs::remove_dir_all(&device).unwrap();
+    }
+
+    #[test]
+    fn ignores_missing_fan_rpm() {
+        let device = sensor_fixture("missing-fan");
+        assert_eq!(read_fan_rpm(&device), None);
+        fs::remove_dir_all(&device).unwrap();
+    }
+
+    #[test]
     fn reads_current_pcie_link_attributes() {
-        let device = pcie_fixture("current");
+        let device = sensor_fixture("current");
         fs::write(device.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
         fs::write(device.join("current_link_width"), "16\n").unwrap();
         let metrics = pcie_metrics(&device);
@@ -290,7 +331,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_legacy_pcie_link_attributes() {
-        let device = pcie_fixture("legacy");
+        let device = sensor_fixture("legacy");
         fs::write(device.join("link_speed"), "8.0 GT/s PCIe\n").unwrap();
         fs::write(device.join("link_width"), "8\n").unwrap();
         let metrics = pcie_metrics(&device);
