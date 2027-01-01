@@ -1,8 +1,8 @@
-# keypin's bundled model catalog. On first use this is copied to
-# $XDG_DATA_HOME/keypin/models.toml (or KEYPIN_DATA/models.toml).
-# Edit that copy to change model metadata without rebuilding keypin.
+# keyhole-control's bundled model catalog. On first use this is copied to
+# $XDG_DATA_HOME/keyhole-control/models.toml (or KEYHOLE_CONTROL_DATA/models.toml).
+# Edit that copy to change model metadata without rebuilding keyhole-control.
 #
-# Each [[models]] entry is one exact model id accepted by keypin.
+# Each [[models]] entry is one exact model id accepted by keyhole-control.
 # `at` on a shard is its optional directory in the Hugging Face repository.
 # `head` and `vision` are optional extra GGUF files passed to keyhole-engine.
 

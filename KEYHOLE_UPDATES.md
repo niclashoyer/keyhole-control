@@ -1,29 +1,29 @@
-# Updating keypin after a Keyhole update
+# Updating keyhole-control after a Keyhole update
 
-keypin is a soft fork of the Keyhole dashboard. The engine remains an external
+keyhole-control is a soft fork of the Keyhole dashboard. The engine remains an external
 `keyhole-engine` executable; this guide does not assume that engine source is
-vendored into keypin. The current TUI parses engine log lines, not Keyhole's
+vendored into keyhole-control. The current TUI parses engine log lines, not Keyhole's
 JSON lifecycle stream.
 
-The current catalog supports the exact NemoChonk entries listed by `keypin
+The current catalog supports the exact NemoChonk entries listed by `keyhole-control
 list`. Model downloading and rig locking are not implemented, and the Nemo
 fitting port covers only part of Keyhole's hardware cases. Re-check those
-boundaries before copying a new Keyhole release into keypin.
+boundaries before copying a new Keyhole release into keyhole-control.
 
-Sources: `README.md`, `src/catalog.rs`, `src/keypin.rs`, `src/fit.rs`, and
+Sources: `README.md`, `src/catalog.rs`, `src/keyhole_control.rs`, `src/fit.rs`, and
 `src/inference.rs`.
 
 ## Update checklist
 
 1. **Record the Keyhole revision being compared.** Keep the Keyhole checkout
-   separate from keypin and inspect a diff between the old and new revisions.
-   Do not overwrite keypin's branch or local work with a Keyhole update.
+   separate from keyhole-control and inspect a diff between the old and new revisions.
+   Do not overwrite the current branch or local work with a Keyhole update.
 2. **Read the catalog, launch wrapper, and engine CLI together.** A catalog
    change can require a TOML change, a Rust schema change, or both. A wrapper
    change can require new arguments or environment variables even when the
    model files are unchanged.
 3. **Update both catalog copies deliberately.** The repository's `models.toml`
-   is compiled into keypin; an existing XDG data-directory copy is not
+   is compiled into keyhole-control; an existing XDG data-directory copy is not
    overwritten automatically.
 4. **Port wrapper behavior, not just file metadata.** Compare model paths,
    warm-up files, optional head/vision files, mode flags, and environment
@@ -32,63 +32,63 @@ Sources: `README.md`, `src/catalog.rs`, `src/keypin.rs`, `src/fit.rs`, and
    flags, warm-up fixture, model shards, and stop-file protocol before a real
    launch.
 6. **Review the fitting port separately.** Catalog `fit` values are inputs to
-   keypin's Rust calculation; they are not a complete port of Keyhole's
+   keyhole-control's Rust calculation; they are not a complete port of Keyhole's
    hardware fitting or locking logic.
-7. **Run the Rust tests and inspect a planned launch.** A real `keypin serve`
+7. **Run the Rust tests and inspect a planned launch.** A real `keyhole-control serve`
    needs the external engine and assets and is not a dry-run.
 
 ## Files to inspect
 
-| Area | Keyhole sources | keypin sources |
+| Area | Keyhole sources | keyhole-control sources |
 | --- | --- | --- |
 | Catalog and download URLs | `app/models/catalog.mjs` (`MODELS`, `FILES`, `KNOWN`, `STARTS`, `url`, `where`) | `models.toml`, `src/catalog.rs` |
 | Model download behavior | `app/models/download.mjs` | `src/catalog.rs` (`download_url`; downloads are not implemented) |
-| Mode and launch planning | `app/engine/modes.mjs` (`plan`, `q35Vars`, `parkVars`, `served`) and `chat.sh` | `src/keypin.rs`, `src/main.rs` |
+| Mode and launch planning | `app/engine/modes.mjs` (`plan`, `q35Vars`, `parkVars`, `served`) and `chat.sh` | `src/keyhole_control.rs`, `src/main.rs` |
 | NemoChonk fitting | `app/fit/nemochonk.mjs`, `app/fit/pc.mjs`, and the engine's `engine/src/nemo/ledger.rs`, `room.rs`, and `open.rs` | `src/fit.rs`, `models.toml` |
-| Engine flags and serving | `engine/src/cli/serve.rs`, `engine/src/cli/flags.rs` | `src/keypin.rs` |
+| Engine flags and serving | `engine/src/cli/serve.rs`, `engine/src/cli/flags.rs` | `src/keyhole_control.rs` |
 | Stop-file handling | `engine/src/gpu.rs`, `docs/setup.md` | `src/keyhole.rs` |
 | TUI log parsing | Engine log output | `src/inference.rs` |
 
 ## Catalog migration
 
-Keyhole's catalog is JavaScript data, not keypin's TOML schema. The Rust
+Keyhole's catalog is JavaScript data, not keyhole-control's TOML schema. The Rust
 catalog types use `deny_unknown_fields`, so do not paste a Keyhole catalog
 object directly into `models.toml`; translate the supported fields and omit
 unsupported metadata.
 
-| Keyhole catalog value | keypin value | Notes |
+| Keyhole catalog value | keyhole-control value | Notes |
 | --- | --- | --- |
-| `files[].modes[].word` | `models[].id` | One keypin entry per supported exact start. Keypin's current schema has no `modes` array. |
-| `files[].id` | `models[].file_id` | Used to map the engine's serving name back to a keypin model id. |
+| `files[].modes[].word` | `models[].id` | One keyhole-control entry per supported exact start. Keyhole-control's current schema has no `modes` array. |
+| `files[].id` | `models[].file_id` | Used to map the engine's serving name back to a keyhole-control model id. |
 | `files[].folder` | `models[].folder` | Local directory below the models directory. |
 | `files[].repo`, `files[].revision` | `models[].repo`, `models[].revision` | Keep the pinned Hugging Face repository and revision together. |
 | `files[].shards[].name`, `size`, `sha256` | `models.shards[]` | Preserve every shard; split files must not be collapsed. |
 | `files[].shards[].at` | `models.shards[].at` | Transform the path as described below; the two schemas are not identical. |
 | `files[].fit.experts` | `models.fit.experts` | NemoChonk fitting metadata. |
-| `fit.slot`, `fit.mean`, `fit.fixed`, `fit.vram` | `fit.slot_bytes`, `fit.mean_bytes`, `fit.fixed_bytes`, `fit.vram_experts` | These are renamed and flattened in keypin. |
+| `fit.slot`, `fit.mean`, `fit.fixed`, `fit.vram` | `fit.slot_bytes`, `fit.mean_bytes`, `fit.fixed_bytes`, `fit.vram_experts` | These are renamed and flattened in keyhole-control. |
 | `fit.head.experts`, `fit.head.slot`, `fit.head.mean` | `fit.head_experts`, `fit.head_slot_bytes`, `fit.head_mean_bytes` | The drafting-head values are flattened. |
 | `fit.sizes` | `fit.sizes` | Keep each pair as `[bytes, layers]`; the second value is a layer count. |
 | Model extras with `kind` `head` or `vision` | `models.head` or `models.vision` | Translate the extra's `id`, `folder`, `repo`, `revision`, and `shard`. |
 
 Other Keyhole catalog fields, such as display names, quality scores,
 performance measurements, `kind`, `quant`, `checking`, `made`, and `recipe`,
-have no direct keypin TOML field. Do not leave them in the TOML unless the Rust
+have no direct keyhole-control TOML field. Do not leave them in the TOML unless the Rust
 schema is extended; unknown fields are rejected.
 
 ### Shard `at` paths need a conversion
 
 Keyhole constructs a download URL as
 `https://huggingface.co/REPO/resolve/REVISION/(shard.at ?? shard.name)`.
-keypin instead constructs `at + "/" + shard.name`, or just `shard.name` when
+keyhole-control instead constructs `at + "/" + shard.name`, or just `shard.name` when
 `at` is absent (`Keyhole/app/models/catalog.mjs`, `url`; `src/catalog.rs`,
 `Shard::repository_path`).
 
 For the current NemoChonk split file, Keyhole has an `at` such as
-`UD-Q4_K_XL/<shard name>`. keypin therefore stores `at = "UD-Q4_K_XL"`, not the
+`UD-Q4_K_XL/<shard name>`. keyhole-control therefore stores `at = "UD-Q4_K_XL"`, not the
 full Keyhole path. Root-level shards omit `at`.
 
 If a future Keyhole shard's `at` names a different file from `shard.name`
-(for example, a shared n-gram table), keypin's current `at + name` construction
+(for example, a shared n-gram table), keyhole-control's current `at + name` construction
 cannot represent it. In that case, update the schema/download logic or leave
 the entry unsupported; do not silently strip the path and produce a wrong URL.
 Also review `Extra::local_path` if a future head or vision shard has a
@@ -98,9 +98,9 @@ repository subdirectory.
 
 - `models.toml` at the repository root is embedded with `include_str!` and is
   the bundled catalog.
-- On first use, keypin copies that bundled catalog to
-  `$XDG_DATA_HOME/keypin/models.toml`, or `~/.local/share/keypin/models.toml`
-  when `XDG_DATA_HOME` is unset. `KEYPIN_DATA` and `KEYPIN_MODELS_TOML` can
+- On first use, keyhole-control copies that bundled catalog to
+  `$XDG_DATA_HOME/keyhole-control/models.toml`, or `~/.local/share/keyhole-control/models.toml`
+  when `XDG_DATA_HOME` is unset. `KEYHOLE_CONTROL_DATA` and `KEYHOLE_CONTROL_MODELS_TOML` can
   override the locations.
 - An existing copied catalog is never overwritten. After a release update,
   back up and edit/migrate that copy explicitly if you want the new metadata.
@@ -114,7 +114,7 @@ Sources: `src/catalog.rs` (`BUNDLED_CATALOG`, `Catalog::load`, and
 ## Wrapper and environment parity
 
 Compare Keyhole's `plan` in `app/engine/modes.mjs` with
-`planned_launch_with_hardware` in `src/keypin.rs`. The current keypin launch is
+`planned_launch_with_hardware` in `src/keyhole_control.rs`. The current keyhole-control launch is
 the NemoChonk path: model plus warm-up, `--ctx`, `--ram-gb`, optional `--head`
 and `--vision`, and `--port`. It does not implement every Keyhole family or
 mode.
@@ -123,51 +123,51 @@ Check each of these when the wrapper changes:
 
 - The first shard is used as the model path; all shards must still exist.
 - The Nemo warm-up is `engine/fixtures/nemo-warm-1200.bin` in a Keyhole
-  checkout, or keypin's `fixtures/nemo-warm-1200.bin` in its data directory.
-  keypin does not generate this fixture.
+  checkout, or keyhole-control's `fixtures/nemo-warm-1200.bin` in its data directory.
+  keyhole-control does not generate this fixture.
 - Optional head and vision files are passed only when present and when the
   corresponding options are enabled.
 - Exact and non-exact modes can require different flags and environment
-  variables. keypin currently accepts exact catalog ids, so add explicit
+  variables. keyhole-control currently accepts exact catalog ids, so add explicit
   support rather than assuming a Keyhole `modes` entry will work automatically.
 - `KEYHOLE_DRY` is a dry-run switch for Keyhole's `chat.sh`/`refresh.sh`
   launchers: it prints what would run without taking a rig or reading a model.
-  It is not a keypin dry-run flag or an engine flag. Check the new launcher
+  It is not a keyhole-control dry-run flag or an engine flag. Check the new launcher
   before using it for comparisons (`Keyhole/docs/setup.md`).
 
-keypin currently sets these wrapper defaults:
+keyhole-control currently sets these wrapper defaults:
 
-| Variable | keypin default | Keyhole reference |
+| Variable | keyhole-control default | Keyhole reference |
 | --- | --- | --- |
 | `KEYHOLE_SPARE_GB` | `0.6` | Keyhole scripts/app use `0.6`; the engine alone documents `0.5`. |
 | `KEYHOLE_SAMPLING` | `model` | Keyhole scripts/app use `model`; the engine alone documents `request`. |
 | `KEYHOLE_PARK` | `2` | Keyhole's exact-mode wrapper sets `2` where parking is allowed; the engine alone does not enable it. |
 | `KEYHOLE_READ16` | `1` | Keyhole's app/CLI faster-reading setting; the engine alone documents it as off. |
 
-These are keypin's choices, not universal engine defaults. Re-read
+These are keyhole-control's choices, not universal engine defaults. Re-read
 `Keyhole/app/engine/modes.mjs`, `Keyhole/chat.sh`, and
 `Keyhole/docs/setup.md` after an update instead of assuming the engine kept
 the same defaults.
 
 ## Engine, fixtures, and process control
 
-- `KEYPIN_ENGINE`/`KEYHOLE_ENGINE` overrides the executable. A Keyhole root can
-  instead provide `engine/target/release/keyhole-engine`; otherwise keypin uses
+- `KEYHOLE_CONTROL_ENGINE`/`KEYHOLE_ENGINE` overrides the executable. A Keyhole root can
+  instead provide `engine/target/release/keyhole-engine`; otherwise keyhole-control uses
   `bin/keyhole-engine` below its data directory. Verify that the selected
-  executable exists and supports the flags keypin passes.
-- `KEYPIN_WARM`/`KEYHOLE_WARM` overrides the warm-up path. Check that the new
-  Keyhole release still provides a compatible Nemo fixture; keypin does not
+  executable exists and supports the flags keyhole-control passes.
+- `KEYHOLE_CONTROL_WARM`/`KEYHOLE_WARM` overrides the warm-up path. Check that the new
+  Keyhole release still provides a compatible Nemo fixture; keyhole-control does not
   download or create it.
 - `validate_launch` checks model shards and the warm-up file, and checks
   path-like engine executables, but it does not prove engine/model
   compatibility. Model downloads are not implemented, so missing assets
   produce an error rather than a fetch.
-- keypin creates a per-process stop file below `run/` and passes its path as
-  `KEYHOLE_STOP`. The engine monitors that file; keypin also has signal
+- keyhole-control creates a per-process stop file below `run/` and passes its path as
+  `KEYHOLE_STOP`. The engine monitors that file; keyhole-control also has signal
   cleanup if the process does not exit. If the engine changes this protocol,
   review both `src/keyhole.rs` and the engine's GPU stop handling.
 
-Sources: `src/keypin.rs` (`Paths`, `planned_launch_with_hardware`, and
+Sources: `src/keyhole_control.rs` (`Paths`, `planned_launch_with_hardware`, and
 `validate_launch`), `src/keyhole.rs`, `Keyhole/engine/src/cli/serve.rs`,
 `Keyhole/engine/src/gpu.rs`, and `Keyhole/docs/setup.md`.
 
@@ -195,9 +195,9 @@ Run the Rust tests (offline when dependencies are already cached):
 cargo test --offline
 ```
 
-Then check `keypin list`. The launch planner is covered by the Rust tests;
-keypin does not currently expose a dry-run `serve` command. Before a real
-`keypin serve`, confirm that the engine executable, every model shard, the
+Then check `keyhole-control list`. The launch planner is covered by the Rust tests;
+keyhole-control does not currently expose a dry-run `serve` command. Before a real
+`keyhole-control serve`, confirm that the engine executable, every model shard, the
 warm-up fixture, and any selected head/vision files are present. If the update
 changes the catalog schema, mode behavior, engine CLI, fitting algorithm, or
 log format, update the corresponding Rust code and tests as well as the TOML.

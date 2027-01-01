@@ -6,7 +6,7 @@ mod gpu;
 mod history;
 mod inference;
 mod keyhole;
-mod keypin;
+mod keyhole_control;
 mod memory;
 mod model;
 mod ui;
@@ -80,9 +80,9 @@ fn parse_args() -> Result<Option<Config>> {
             if args.len() != 1 {
                 bail!("list takes no arguments");
             }
-            let paths = keypin::Paths::resolve().map_err(|error| anyhow!(error))?;
+            let paths = keyhole_control::Paths::resolve().map_err(|error| anyhow!(error))?;
             let models = catalog::Catalog::load(&paths.catalog).map_err(|error| anyhow!(error))?;
-            keypin::print_list(&models);
+            keyhole_control::print_list(&models);
             Ok(None)
         }
         "serve" => {
@@ -111,7 +111,7 @@ fn parse_args() -> Result<Option<Config>> {
                 index += 1;
             }
             let (model_id, options) =
-                keypin::parse_launch_args(&launch_args).map_err(|error| anyhow!(error))?;
+                keyhole_control::parse_launch_args(&launch_args).map_err(|error| anyhow!(error))?;
             let models =
                 catalog::Catalog::load(&options.paths.catalog).map_err(|error| anyhow!(error))?;
             let model = models
@@ -119,8 +119,10 @@ fn parse_args() -> Result<Option<Config>> {
                 .ok_or_else(|| anyhow!("unknown model '{model_id}'"))?;
             options.paths.ensure().map_err(|error| anyhow!(error))?;
             let hardware = fit::Hardware::read();
-            let launch = keypin::planned_launch_with_hardware(model, &options, hardware.as_ref());
-            keypin::validate_launch(model, &options, &launch).map_err(|error| anyhow!(error))?;
+            let launch =
+                keyhole_control::planned_launch_with_hardware(model, &options, hardware.as_ref());
+            keyhole_control::validate_launch(model, &options, &launch)
+                .map_err(|error| anyhow!(error))?;
             let model_name = model.id.clone();
             let connection = ui::ConnectionInfo {
                 port: options.port,
@@ -147,7 +149,7 @@ fn parse_args() -> Result<Option<Config>> {
 }
 
 fn usage() -> &'static str {
-    "Usage: keypin serve MODEL [--headless] [options]\n\
+    "Usage: keyhole-control serve MODEL [--headless] [options]\n\
      \n\
      Commands:\n\
        serve MODEL          Start keyhole-engine and show the dashboard\n\
@@ -166,10 +168,10 @@ fn usage() -> &'static str {
        --api-key KEY        LAN API key; also enables LAN (not saved)\n\
        -h, --help           Show this help\n\
      \n\
-     Data defaults to $XDG_DATA_HOME/keypin or ~/.local/share/keypin.\n\
-     models.toml is created there on first use; KEYPIN_MODELS_TOML overrides its path.\n\
+     Data defaults to $XDG_DATA_HOME/keyhole-control or ~/.local/share/keyhole-control.\n\
+     models.toml is created there on first use; KEYHOLE_CONTROL_MODELS_TOML overrides its path.\n\
      config.toml stores optional port/context/fast-reading defaults and generated LAN keys.\n\
-     KEYPIN_CONFIG overrides the config path; KEYPIN_MODELS, KEYPIN_ENGINE, KEYPIN_WARM,\n\
+     KEYHOLE_CONTROL_CONFIG overrides the config path; KEYHOLE_CONTROL_MODELS, KEYHOLE_CONTROL_ENGINE, KEYHOLE_CONTROL_WARM,\n\
      and KEYHOLE_ROOT override asset paths.\n\
      NemoChonk fitting uses detected RAM/VRAM; KEYHOLE_RAM_GB or --ram-gb overrides it.\n\
      Model downloads and rig locking are not implemented yet.\n\
@@ -556,7 +558,7 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::{write_log_replay, MIN_POLL_INTERVAL};
-    use crate::keypin::parse_context;
+    use crate::keyhole_control::parse_context;
     use crate::model::LogEntry;
 
     #[test]

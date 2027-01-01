@@ -56,9 +56,10 @@ pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), S
     fs::create_dir_all(&config.stop_dir)
         .map_err(|error| format!("Could not create stop directory: {error}"))?;
     let sequence = NEXT_STOP_FILE.fetch_add(1, Ordering::Relaxed);
-    let stop_file = config
-        .stop_dir
-        .join(format!("keypin-{}-{sequence}.stop", std::process::id()));
+    let stop_file = config.stop_dir.join(format!(
+        "keyhole-control-{}-{sequence}.stop",
+        std::process::id()
+    ));
     match fs::remove_file(&stop_file) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 const MAX_REQUESTS: usize = 50;
 
-/// Maps the engine's full serving names to the keypin catalog ids.
+/// Maps the engine's full serving names to the keyhole-control catalog ids.
 fn short_model_code(model_codes: &HashMap<String, String>, name: &str) -> String {
     model_codes
         .get(name)

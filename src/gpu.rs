@@ -44,7 +44,7 @@ pub fn read() -> Result<GpuStatus, String> {
         return Err("No AMD GPU with memory sysfs metrics found".into());
     };
 
-    let name = std::env::var("KEYHOLE_DASHBOARD_GPU_NAME")
+    let name = std::env::var("KEYHOLE_CONTROL_GPU_NAME")
         .ok()
         .filter(|name| !name.is_empty())
         .or_else(|| read_string(&device.join("product_name")))
@@ -444,7 +444,7 @@ Agent 1
 
     fn sensor_fixture(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "keyhole-dashboard-sensor-{name}-{}",
+            "keyhole-control-sensor-{name}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);

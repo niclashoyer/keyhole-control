@@ -20,33 +20,36 @@ pub struct Paths {
 
 impl Paths {
     pub fn resolve() -> Result<Self, String> {
-        let root = env_path(&["KEYPIN_ROOT", "KEYHOLE_ROOT"]);
-        let data = if let Some(path) = env_path(&["KEYPIN_DATA"]) {
+        let root = env_path(&["KEYHOLE_CONTROL_ROOT", "KEYHOLE_ROOT"]);
+        let data = if let Some(path) = env_path(&["KEYHOLE_CONTROL_DATA"]) {
             path
         } else if let Some(path) = env_path(&["XDG_DATA_HOME"]) {
-            path.join("keypin")
+            path.join("keyhole-control")
         } else {
-            let home = env_path(&["HOME"])
-                .ok_or_else(|| "HOME is not set; set KEYPIN_DATA or XDG_DATA_HOME".to_string())?;
-            home.join(".local/share/keypin")
+            let home = env_path(&["HOME"]).ok_or_else(|| {
+                "HOME is not set; set KEYHOLE_CONTROL_DATA or XDG_DATA_HOME".to_string()
+            })?;
+            home.join(".local/share/keyhole-control")
         };
-        let models = env_path(&["KEYPIN_MODELS", "KEYHOLE_MODELS"]).unwrap_or_else(|| {
+        let models = env_path(&["KEYHOLE_CONTROL_MODELS", "KEYHOLE_MODELS"]).unwrap_or_else(|| {
             root.as_ref()
                 .map(|path| path.join("models"))
                 .unwrap_or_else(|| data.join("models"))
         });
-        let engine = env_path(&["KEYPIN_ENGINE", "KEYHOLE_ENGINE"]).unwrap_or_else(|| {
+        let engine = env_path(&["KEYHOLE_CONTROL_ENGINE", "KEYHOLE_ENGINE"]).unwrap_or_else(|| {
             root.as_ref()
                 .map(|path| path.join("engine/target/release/keyhole-engine"))
                 .unwrap_or_else(|| data.join("bin/keyhole-engine"))
         });
-        let warm = env_path(&["KEYPIN_WARM", "KEYHOLE_WARM"]).unwrap_or_else(|| {
+        let warm = env_path(&["KEYHOLE_CONTROL_WARM", "KEYHOLE_WARM"]).unwrap_or_else(|| {
             root.as_ref()
                 .map(|path| path.join("engine/fixtures/nemo-warm-1200.bin"))
                 .unwrap_or_else(|| data.join("fixtures/nemo-warm-1200.bin"))
         });
-        let catalog = env_path(&["KEYPIN_MODELS_TOML"]).unwrap_or_else(|| data.join("models.toml"));
-        let config = env_path(&["KEYPIN_CONFIG"]).unwrap_or_else(|| data.join("config.toml"));
+        let catalog =
+            env_path(&["KEYHOLE_CONTROL_MODELS_TOML"]).unwrap_or_else(|| data.join("models.toml"));
+        let config =
+            env_path(&["KEYHOLE_CONTROL_CONFIG"]).unwrap_or_else(|| data.join("config.toml"));
         Ok(Self {
             run: data.join("run"),
             data,
@@ -441,13 +444,13 @@ pub fn validate_launch(
     }
     if !launch.warm_path.is_file() {
         return Err(format!(
-            "warm-up fixture {} is missing; provide KEYPIN_WARM or place it in the keypin data directory",
+            "warm-up fixture {} is missing; provide KEYHOLE_CONTROL_WARM or place it in the keyhole-control data directory",
             launch.warm_path.display()
         ));
     }
     if launch.program.components().count() > 1 && !launch.program.is_file() {
         return Err(format!(
-            "keyhole-engine {} is missing; set KEYPIN_ENGINE to an engine executable",
+            "keyhole-engine {} is missing; set KEYHOLE_CONTROL_ENGINE to an engine executable",
             launch.program.display()
         ));
     }
@@ -464,7 +467,7 @@ fn take_value(args: &[String], index: &mut usize) -> Result<String, String> {
 pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), String> {
     let model_id = args
         .first()
-        .ok_or_else(|| "a model id is required; use 'keypin list'".to_string())?;
+        .ok_or_else(|| "a model id is required; use 'keyhole-control list'".to_string())?;
     let mut context = None;
     let mut ram_gb = None;
     let mut port = None;
@@ -571,7 +574,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("keypin-{name}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("keyhole-control-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
@@ -579,13 +583,13 @@ mod tests {
 
     fn test_paths() -> Paths {
         Paths {
-            data: PathBuf::from("/tmp/keypin-test"),
-            catalog: PathBuf::from("/tmp/keypin-test/models.toml"),
-            config: PathBuf::from("/tmp/keypin-test/config.toml"),
-            models: PathBuf::from("/tmp/keypin-test/models"),
-            engine: PathBuf::from("/tmp/keypin-test/bin/keyhole-engine"),
-            warm: PathBuf::from("/tmp/keypin-test/fixtures/nemo-warm-1200.bin"),
-            run: PathBuf::from("/tmp/keypin-test/run"),
+            data: PathBuf::from("/tmp/keyhole-control-test"),
+            catalog: PathBuf::from("/tmp/keyhole-control-test/models.toml"),
+            config: PathBuf::from("/tmp/keyhole-control-test/config.toml"),
+            models: PathBuf::from("/tmp/keyhole-control-test/models"),
+            engine: PathBuf::from("/tmp/keyhole-control-test/bin/keyhole-engine"),
+            warm: PathBuf::from("/tmp/keyhole-control-test/fixtures/nemo-warm-1200.bin"),
+            run: PathBuf::from("/tmp/keyhole-control-test/run"),
         }
     }
 
@@ -617,13 +621,13 @@ mod tests {
     #[test]
     fn launch_uses_nemo_defaults() {
         let paths = Paths {
-            data: PathBuf::from("/tmp/keypin-test"),
-            catalog: PathBuf::from("/tmp/keypin-test/models.toml"),
-            config: PathBuf::from("/tmp/keypin-test/config.toml"),
-            models: PathBuf::from("/tmp/keypin-test/models"),
-            engine: PathBuf::from("/tmp/keypin-test/bin/keyhole-engine"),
-            warm: PathBuf::from("/tmp/keypin-test/fixtures/nemo-warm-1200.bin"),
-            run: PathBuf::from("/tmp/keypin-test/run"),
+            data: PathBuf::from("/tmp/keyhole-control-test"),
+            catalog: PathBuf::from("/tmp/keyhole-control-test/models.toml"),
+            config: PathBuf::from("/tmp/keyhole-control-test/config.toml"),
+            models: PathBuf::from("/tmp/keyhole-control-test/models"),
+            engine: PathBuf::from("/tmp/keyhole-control-test/bin/keyhole-engine"),
+            warm: PathBuf::from("/tmp/keyhole-control-test/fixtures/nemo-warm-1200.bin"),
+            run: PathBuf::from("/tmp/keyhole-control-test/run"),
         };
         let options = LaunchOptions::from_env(paths, &Config::default());
         let catalog = Catalog::bundled().unwrap();
