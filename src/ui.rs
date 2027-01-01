@@ -50,15 +50,17 @@ pub enum Tab {
     Hardware,
     Requests,
     Log,
+    Connection,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Trends,
         Tab::Hardware,
         Tab::Requests,
         Tab::Log,
+        Tab::Connection,
     ];
 
     fn index(self) -> usize {
@@ -91,9 +93,17 @@ fn border_style() -> Style {
     Style::default().fg(BORDER).bg(BACKGROUND)
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionInfo {
+    pub port: u16,
+    pub lan_addresses: Option<String>,
+    pub api_key: Option<String>,
+}
+
 pub struct TabData<'a> {
     pub log_lines: &'a [LogEntry],
     pub requests: &'a [RequestRecord],
+    pub connection: &'a ConnectionInfo,
     pub log_scroll: usize,
     pub logo_tick: u64,
 }
@@ -135,13 +145,14 @@ pub fn draw(
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
         Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
         Tab::Requests => draw_requests(frame, rows[1], data.requests),
+        Tab::Connection => draw_connection(frame, rows[1], data.connection),
     }
     let scroll_hint = if selected_tab == Tab::Log {
         "  Up/Down scroll"
     } else {
         ""
     };
-    let footer = format!("1-5/click panes  Tab/Left/Right tabs  q quit{scroll_hint}");
+    let footer = format!("1-6/click panes  Tab/Left/Right tabs  q quit{scroll_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
     regions
 }
@@ -160,7 +171,14 @@ pub fn tab_at(regions: &[(Rect, Tab)], x: u16, y: u16) -> Option<Tab> {
 }
 
 fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) -> Vec<(Rect, Tab)> {
-    let titles = ["Overview", "Trends", "Hardware", "Requests", "Log"];
+    let titles = [
+        "Overview",
+        "Trends",
+        "Hardware",
+        "Requests",
+        "Log",
+        "Connection",
+    ];
     let mut spans = Vec::new();
     let mut regions = Vec::new();
     let mut x = area.x;
@@ -827,6 +845,52 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     frame.render_widget(table, area);
 }
 
+fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
+    let block = Block::default()
+        .title("Connection / API")
+        .borders(Borders::ALL)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let lan_enabled = info.api_key.as_deref().map_or(false, |key| !key.is_empty());
+    let addresses = if lan_enabled {
+        info.lan_addresses
+            .clone()
+            .unwrap_or_else(|| "all local addresses".to_string())
+    } else {
+        "localhost only".to_string()
+    };
+    let lines = vec![
+        labeled("Local API", format!("http://127.0.0.1:{}/v1", info.port)),
+        labeled(
+            "LAN",
+            if lan_enabled {
+                "enabled".to_string()
+            } else {
+                "disabled (localhost only)".to_string()
+            },
+        ),
+        labeled("LAN addresses", addresses),
+        labeled(
+            "API key",
+            info.api_key
+                .clone()
+                .unwrap_or_else(|| "not set".to_string()),
+        ),
+        labeled(
+            "Authentication",
+            "Authorization: Bearer KEY or x-api-key: KEY".to_string(),
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
     let block = Block::default()
         .title("Keyhole log (UTC)")
@@ -1113,6 +1177,7 @@ mod tests {
             TabData {
                 log_lines: &log_lines,
                 requests: &[],
+                connection: &ConnectionInfo::default(),
                 log_scroll: 0,
                 logo_tick: 0,
             },
@@ -1244,6 +1309,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1310,14 +1376,51 @@ mod tests {
     }
 
     #[test]
+    fn connection_tab_shows_api_and_lan_details() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let connection = ConnectionInfo {
+            port: 9090,
+            lan_addresses: Some("192.168.1.20".to_string()),
+            api_key: Some("explicit-key-1234".to_string()),
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &Snapshot::default(),
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        connection: &connection,
+                        log_scroll: 0,
+                        logo_tick: 0,
+                    },
+                    Tab::Connection,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("Connection / API"));
+        assert!(content.contains("http://127.0.0.1:9090/v1"));
+        assert!(content.contains("192.168.1.20"));
+        assert!(content.contains("explicit-key-1234"));
+        assert!(content.contains("Authorization: Bearer KEY"));
+    }
+
+    #[test]
     fn digits_select_all_panes() {
         assert_eq!(Tab::from_digit('1'), Some(Tab::Overview));
         assert_eq!(Tab::from_digit('2'), Some(Tab::Trends));
         assert_eq!(Tab::from_digit('3'), Some(Tab::Hardware));
         assert_eq!(Tab::from_digit('4'), Some(Tab::Requests));
         assert_eq!(Tab::from_digit('5'), Some(Tab::Log));
+        assert_eq!(Tab::from_digit('6'), Some(Tab::Connection));
         assert_eq!(Tab::from_digit('0'), None);
-        assert_eq!(Tab::from_digit('6'), None);
+        assert_eq!(Tab::from_digit('7'), None);
     }
 
     #[test]
@@ -1353,6 +1456,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &requests,
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1394,6 +1498,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1445,6 +1550,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1492,6 +1598,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1540,6 +1647,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1616,6 +1724,7 @@ mod tests {
                     TabData {
                         log_lines: &lines,
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 2,
                         logo_tick: 0,
                     },
@@ -1749,6 +1858,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },
@@ -1814,6 +1924,7 @@ mod tests {
                     TabData {
                         log_lines: &[],
                         requests: &[],
+                        connection: &ConnectionInfo::default(),
                         log_scroll: 0,
                         logo_tick: 0,
                     },

@@ -21,6 +21,8 @@ cargo install --path .
 keypin list
 keypin serve nemochonk-gsq-iq2xxs
 keypin serve nemochonk-gsq-iq2xxs --headless
+keypin serve nemochonk-gsq-iq3s --ctx 128k --port 9090
+keypin serve nemochonk-gsq-iq3s --lan --lan-filter 192.168.1.20
 ```
 
 The model ids currently supported are the exact NemoChonk variants shown by `keypin list`:
@@ -34,6 +36,40 @@ engine's `KEYHOLE_STOP` file, with signal cleanup if the engine does not exit.
 The engine, model shards, and Nemo warm-up fixture must already exist. Model downloads, hardware
 fitting, and rig locking are not implemented yet; missing assets produce an explicit error.
 
+### API and LAN connection
+
+`--port PORT` sets the engine port and `--ctx N|NK|NM|NG` sets its context size. LAN is disabled
+by default. `--lan` enables listening on all local addresses; it reuses
+`--api-key KEY` or `KEYHOLE_LAN_KEY`, then the `lan_key` in `config.toml`, and otherwise generates
+and stores a 32-character API key. For compatibility, `--api-key KEY` by itself also enables LAN.
+Keys need at least 16 ASCII graphic characters, and explicit or environment keys are not saved.
+
+`--lan-filter ADDRS` sets `KEYHOLE_LAN_AT`, a comma-separated list of this machine's IPv4 or IPv6
+addresses that LAN clients may use. It is a destination filter, not a bind address, and is only
+used when LAN is enabled; `0.0.0.0` and `::` are rejected. With no filter, all local addresses are
+allowed. `KEYHOLE_LAN_AT` and `KEYHOLE_LAN_KEY` are also honored; an environment key enables LAN,
+while a filter or stored key alone does not.
+
+The Connection tab (key `6`) shows the local API URL, LAN state and addresses, API key, and
+authentication headers (`Authorization: Bearer KEY` or `x-api-key: KEY`). LAN access is not encrypted;
+use it only on a trusted network.
+
+### Configuration
+
+`config.toml` is stored next to `models.toml` in the keypin data directory. Set `KEYPIN_CONFIG` to
+use a different path. It supports an automatically maintained `lan_key` plus optional `port` and
+`context` defaults:
+
+```toml
+port = 9090
+context = "128k"
+```
+
+`context` accepts either a byte count or a string with a `K`, `M`, or `G` suffix. Precedence is CLI
+options, then `KEYHOLE_PORT`/`KEYHOLE_CTX`, then config defaults, then built-in defaults. Other TOML
+keys are preserved when keypin saves a generated LAN key. On Unix, the file is written with user-only
+permissions.
+
 ## Asset paths
 
 By default, keypin uses `$XDG_DATA_HOME/keypin`, or `~/.local/share/keypin` when `XDG_DATA_HOME` is
@@ -45,6 +81,7 @@ unset:
 ├── bin/keyhole-engine
 ├── fixtures/nemo-warm-1200.bin
 ├── models.toml          # editable model metadata
+├── config.toml          # defaults and persisted LAN key
 └── run/                 # per-process KEYHOLE_STOP files
 ```
 

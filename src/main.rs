@@ -49,6 +49,7 @@ struct Config {
     model: String,
     catalog: catalog::Catalog,
     keyhole: LaunchConfig,
+    connection: ui::ConnectionInfo,
     headless: bool,
 }
 
@@ -119,11 +120,17 @@ fn parse_args() -> Result<Option<Config>> {
             let launch = keypin::planned_launch(model, &options);
             keypin::validate_launch(model, &options, &launch).map_err(|error| anyhow!(error))?;
             let model_name = model.id.clone();
+            let connection = ui::ConnectionInfo {
+                port: options.port,
+                lan_addresses: options.address.clone(),
+                api_key: options.api_key.clone(),
+            };
             Ok(Some(Config {
                 poll_interval,
                 context: options.context,
                 model: model_name,
                 catalog: models,
+                connection,
                 keyhole: LaunchConfig {
                     executable: launch.program,
                     args: launch.args,
@@ -148,14 +155,20 @@ fn usage() -> &'static str {
        --headless           Print engine logs instead of starting the TUI\n\
        --poll-interval SECS Hardware refresh interval (default: 2)\n\
        --ctx N|NK|NM|NG     Context size (default: 32768)\n\
+       --port PORT          Engine port (default: 8080)\n\
+       --lan                Listen on all local addresses; reuse or generate a LAN key\n\
+       --lan-filter ADDRS   LAN destination IPv4/IPv6 addresses, comma-separated\n\
+       --api-key KEY        LAN API key; also enables LAN (not saved)\n\
        -h, --help           Show this help\n\
      \n\
      Data defaults to $XDG_DATA_HOME/keypin or ~/.local/share/keypin.\n\
      models.toml is created there on first use; KEYPIN_MODELS_TOML overrides its path.\n\
-     KEYPIN_MODELS, KEYPIN_ENGINE, KEYPIN_WARM, and KEYHOLE_ROOT override asset paths.\n\
+     config.toml stores optional port/context defaults and generated LAN keys.\n\
+     KEYPIN_CONFIG overrides the config path; KEYPIN_MODELS, KEYPIN_ENGINE, KEYPIN_WARM,\n\
+     and KEYHOLE_ROOT override asset paths.\n\
      Model downloads, hardware fitting, and rig locking are not implemented yet.\n\
      \n\
-     Controls: 1-5 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
+     Controls: 1-6 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }
 
 fn print_usage() {
@@ -339,6 +352,7 @@ fn event_loop(
                 ui::TabData {
                     log_lines: log_lines.as_slice(),
                     requests: log_parser.requests(),
+                    connection: &config.connection,
                     log_scroll,
                     logo_tick,
                 },
@@ -521,6 +535,7 @@ fn event_loop(
                     ui::TabData {
                         log_lines: log_lines.as_slice(),
                         requests: log_parser.requests(),
+                        connection: &config.connection,
                         log_scroll,
                         logo_tick,
                     },

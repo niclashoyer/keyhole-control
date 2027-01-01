@@ -1,13 +1,17 @@
 use crate::catalog::{Catalog, Model};
+use getrandom::getrandom;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub data: PathBuf,
     pub catalog: PathBuf,
+    pub config: PathBuf,
     pub models: PathBuf,
     pub engine: PathBuf,
     pub warm: PathBuf,
@@ -42,10 +46,12 @@ impl Paths {
                 .unwrap_or_else(|| data.join("fixtures/nemo-warm-1200.bin"))
         });
         let catalog = env_path(&["KEYPIN_MODELS_TOML"]).unwrap_or_else(|| data.join("models.toml"));
+        let config = env_path(&["KEYPIN_CONFIG"]).unwrap_or_else(|| data.join("config.toml"));
         Ok(Self {
             run: data.join("run"),
             data,
             catalog,
+            config,
             models,
             engine,
             warm,
@@ -91,12 +97,174 @@ pub fn parse_context(value: &str) -> Result<u64, String> {
     Ok(context)
 }
 
+fn generate_api_key() -> Result<String, String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut bytes = [0_u8; 24];
+    getrandom(&mut bytes).map_err(|error| format!("could not generate LAN API key: {error}"))?;
+    let mut key = String::with_capacity(32);
+    for chunk in bytes.chunks_exact(3) {
+        let value = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        for shift in [18_u32, 12, 6, 0] {
+            key.push(ALPHABET[((value >> shift) & 0x3f) as usize] as char);
+        }
+    }
+    Ok(key)
+}
+
+fn validate_api_key(value: &str) -> Result<(), String> {
+    if value.len() < 16 || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err("--api-key must contain at least 16 ASCII graphic characters".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Config {
+    lan_key: Option<String>,
+    port: Option<u16>,
+    context: Option<u64>,
+}
+
+fn read_config(path: &Path) -> Result<toml::Table, String> {
+    match fs::read_to_string(path) {
+        Ok(source) => toml::from_str(&source)
+            .map_err(|error| format!("could not parse {}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
+        Err(error) => Err(format!("could not read {}: {error}", path.display())),
+    }
+}
+
+fn load_config(path: &Path) -> Result<Config, String> {
+    let table = read_config(path)?;
+    let mut config = Config::default();
+
+    if let Some(value) = table.get("lan_key") {
+        let key = value
+            .as_str()
+            .ok_or_else(|| format!("lan_key in {} must be a string", path.display()))?;
+        validate_api_key(key)
+            .map_err(|error| format!("invalid lan_key in {}: {error}", path.display()))?;
+        config.lan_key = Some(key.to_string());
+    }
+    if let Some(value) = table.get("port") {
+        let port = value
+            .as_integer()
+            .and_then(|value| u16::try_from(value).ok())
+            .ok_or_else(|| {
+                format!(
+                    "port in {} must be an integer from 0 to 65535",
+                    path.display()
+                )
+            })?;
+        config.port = Some(port);
+    }
+    if let Some(value) = table.get("context") {
+        let context = match value {
+            toml::Value::Integer(value) => u64::try_from(*value).ok().filter(|value| *value > 0),
+            toml::Value::String(value) => parse_context(value).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
+                "context in {} must be a positive integer or context string",
+                path.display()
+            )
+        })?;
+        config.context = Some(context);
+    }
+
+    Ok(config)
+}
+
+fn write_config(path: &Path, table: &toml::Table) -> Result<(), String> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let source = toml::to_string(table)
+        .map_err(|error| format!("could not serialize {}: {error}", path.display()))?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+    file.write_all(source.as_bytes())
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|error| format!("could not set permissions on {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn save_lan_key(path: &Path, key: &str) -> Result<(), String> {
+    validate_api_key(key)?;
+    let mut table = read_config(path)?;
+    table.insert("lan_key".to_string(), toml::Value::String(key.to_string()));
+    write_config(path, &table)
+}
+
+fn parse_addresses(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        return Err("--lan-filter needs at least one IPv4 or IPv6 address".to_string());
+    }
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("--lan-filter contains an empty address".to_string());
+        }
+        let address = part.parse::<IpAddr>().map_err(|_| {
+            format!("invalid LAN address '{part}'; use IPv4 or IPv6 addresses separated by commas")
+        })?;
+        if address.is_unspecified() {
+            return Err(format!("LAN address '{part}' must be a specific address"));
+        }
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    Ok(addresses
+        .iter()
+        .map(|address| address.to_string())
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+fn finish_lan_options(options: &mut LaunchOptions) -> Result<(), String> {
+    options.address = options
+        .address
+        .as_deref()
+        .map(parse_addresses)
+        .transpose()?;
+    if let Some(value) = &options.api_key {
+        validate_api_key(value)?;
+    }
+    if options.lan && options.api_key.is_none() {
+        options.api_key = Some(generate_api_key()?);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub paths: Paths,
     pub context: u64,
     pub ram_gb: String,
     pub port: u16,
+    pub lan: bool,
+    pub address: Option<String>,
+    pub api_key: Option<String>,
     pub head: bool,
     pub vision: bool,
     pub spare_gb: String,
@@ -105,16 +273,25 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
-    fn from_env(paths: Paths) -> Self {
+    fn from_env(paths: Paths, config: &Config) -> Self {
         let context = env::var("KEYHOLE_CTX")
             .ok()
             .and_then(|value| parse_context(&value).ok())
+            .or(config.context)
             .unwrap_or(32_768);
         let ram_gb = env::var("KEYHOLE_RAM_GB").unwrap_or_else(|_| "24".to_string());
         let port = env::var("KEYHOLE_PORT")
             .ok()
             .and_then(|value| value.parse().ok())
+            .or(config.port)
             .unwrap_or(8080);
+        let address = env::var("KEYHOLE_LAN_AT")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let api_key = env::var("KEYHOLE_LAN_KEY")
+            .ok()
+            .filter(|value| !value.is_empty());
+        let lan = api_key.is_some();
         let head = env::var("KEYHOLE_HEAD")
             .map(|value| value != "0")
             .unwrap_or(true);
@@ -129,12 +306,21 @@ impl LaunchOptions {
             context,
             ram_gb,
             port,
+            lan,
+            address,
+            api_key,
             head,
             vision,
             spare_gb,
             sampling,
             park,
         }
+    }
+}
+
+fn apply_config_lan_key(options: &mut LaunchOptions, config: &Config) {
+    if options.api_key.is_none() && options.lan {
+        options.api_key = config.lan_key.clone();
     }
 }
 
@@ -186,6 +372,12 @@ pub fn planned_launch(model: &Model, options: &LaunchOptions) -> Launch {
     environment.insert("KEYHOLE_SPARE_GB".to_string(), options.spare_gb.clone());
     environment.insert("KEYHOLE_SAMPLING".to_string(), options.sampling.clone());
     environment.insert("KEYHOLE_PARK".to_string(), options.park.clone());
+    if let Some(address) = &options.address {
+        environment.insert("KEYHOLE_LAN_AT".to_string(), address.clone());
+    }
+    if let Some(api_key) = &options.api_key {
+        environment.insert("KEYHOLE_LAN_KEY".to_string(), api_key.clone());
+    }
     Launch {
         program: options.paths.engine.clone(),
         args,
@@ -241,6 +433,9 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     let mut context = None;
     let mut ram_gb = None;
     let mut port = None;
+    let mut lan_from_cli = false;
+    let mut address = None;
+    let mut api_key = None;
     let mut head = None;
     let mut vision = None;
     let mut spare_gb = None;
@@ -258,6 +453,9 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
                         .map_err(|_| "--port must be a number from 0 to 65535".to_string())?,
                 )
             }
+            "--lan" => lan_from_cli = true,
+            "--lan-filter" => address = Some(take_value(args, &mut index)?),
+            "--api-key" => api_key = Some(take_value(args, &mut index)?),
             "--head" => head = Some(true),
             "--no-head" => head = Some(false),
             "--vision" => vision = Some(true),
@@ -269,7 +467,9 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
         }
         index += 1;
     }
-    let mut options = LaunchOptions::from_env(Paths::resolve()?);
+    let paths = Paths::resolve()?;
+    let config = load_config(&paths.config)?;
+    let mut options = LaunchOptions::from_env(paths, &config);
     if let Some(value) = context {
         options.context = value;
     }
@@ -278,6 +478,15 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     }
     if let Some(value) = port {
         options.port = value;
+    }
+    if let Some(value) = address {
+        options.address = Some(value);
+    }
+    if lan_from_cli || api_key.is_some() {
+        options.lan = true;
+    }
+    if let Some(value) = api_key {
+        options.api_key = Some(value);
     }
     if let Some(value) = head {
         options.head = value;
@@ -293,6 +502,16 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     }
     if let Some(value) = park {
         options.park = value;
+    }
+    apply_config_lan_key(&mut options, &config);
+    let generate_key = options.lan && options.api_key.is_none();
+    finish_lan_options(&mut options)?;
+    if generate_key {
+        let key = options
+            .api_key
+            .as_deref()
+            .ok_or_else(|| "could not generate LAN API key".to_string())?;
+        save_lan_key(&options.paths.config, key)?;
     }
     Ok((model_id.clone(), options))
 }
@@ -310,6 +529,42 @@ pub fn print_list(catalog: &Catalog) {
 mod tests {
     use super::*;
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("keypin-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn test_paths() -> Paths {
+        Paths {
+            data: PathBuf::from("/tmp/keypin-test"),
+            catalog: PathBuf::from("/tmp/keypin-test/models.toml"),
+            config: PathBuf::from("/tmp/keypin-test/config.toml"),
+            models: PathBuf::from("/tmp/keypin-test/models"),
+            engine: PathBuf::from("/tmp/keypin-test/bin/keyhole-engine"),
+            warm: PathBuf::from("/tmp/keypin-test/fixtures/nemo-warm-1200.bin"),
+            run: PathBuf::from("/tmp/keypin-test/run"),
+        }
+    }
+
+    fn test_options() -> LaunchOptions {
+        LaunchOptions {
+            paths: test_paths(),
+            context: 32_768,
+            ram_gb: "24".to_string(),
+            port: 8080,
+            lan: false,
+            address: None,
+            api_key: None,
+            head: true,
+            vision: true,
+            spare_gb: "0.6".to_string(),
+            sampling: "model".to_string(),
+            park: "2".to_string(),
+        }
+    }
+
     #[test]
     fn context_accepts_k_suffix() {
         assert_eq!(parse_context("128k").unwrap(), 131_072);
@@ -322,12 +577,13 @@ mod tests {
         let paths = Paths {
             data: PathBuf::from("/tmp/keypin-test"),
             catalog: PathBuf::from("/tmp/keypin-test/models.toml"),
+            config: PathBuf::from("/tmp/keypin-test/config.toml"),
             models: PathBuf::from("/tmp/keypin-test/models"),
             engine: PathBuf::from("/tmp/keypin-test/bin/keyhole-engine"),
             warm: PathBuf::from("/tmp/keypin-test/fixtures/nemo-warm-1200.bin"),
             run: PathBuf::from("/tmp/keypin-test/run"),
         };
-        let options = LaunchOptions::from_env(paths);
+        let options = LaunchOptions::from_env(paths, &Config::default());
         let catalog = Catalog::bundled().unwrap();
         let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
         let launch = planned_launch(model, &options);
@@ -338,5 +594,152 @@ mod tests {
         assert!(launch.args.contains(&"24".to_string()));
         assert_eq!(launch.env.get("KEYHOLE_PARK"), Some(&"2".to_string()));
         assert_eq!(launch.env.get("KEYHOLE_SPARE_GB"), Some(&"0.6".to_string()));
+    }
+
+    #[test]
+    fn lan_addresses_are_validated_and_deduplicated() {
+        assert_eq!(
+            parse_addresses("192.168.1.20, ::1,192.168.1.20").unwrap(),
+            "192.168.1.20,::1"
+        );
+        assert!(parse_addresses("0.0.0.0").is_err());
+        assert!(parse_addresses("localhost").is_err());
+        assert!(parse_addresses("192.168.1.20,").is_err());
+    }
+
+    #[test]
+    fn lan_key_is_generated_and_preserved() {
+        let mut options = test_options();
+        options.lan = true;
+        options.address = Some("192.168.1.20".to_string());
+        finish_lan_options(&mut options).unwrap();
+
+        let generated = options.api_key.clone().unwrap();
+        assert_eq!(generated.len(), 32);
+        assert!(generated
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'));
+
+        finish_lan_options(&mut options).unwrap();
+        assert_eq!(options.api_key.as_deref(), Some(generated.as_str()));
+
+        options.api_key = Some("explicit-key-1234".to_string());
+        finish_lan_options(&mut options).unwrap();
+        assert_eq!(options.api_key.as_deref(), Some("explicit-key-1234"));
+    }
+
+    #[test]
+    fn lan_filter_alone_does_not_enable_lan() {
+        let mut options = test_options();
+        options.address = Some("192.168.1.20".to_string());
+        finish_lan_options(&mut options).unwrap();
+        assert!(!options.lan);
+        assert_eq!(options.api_key, None);
+    }
+
+    #[test]
+    fn config_loads_defaults_and_preserves_unknown_keys() {
+        let directory = temp_dir("config");
+        let path = directory.join("config.toml");
+        fs::write(
+            &path,
+            "port = 9090\ncontext = \"128k\"\nunknown = \"keep\"\n",
+        )
+        .unwrap();
+
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.port, Some(9090));
+        assert_eq!(config.context, Some(131_072));
+
+        save_lan_key(&path, "generated-key-1234").unwrap();
+        let table = read_config(&path).unwrap();
+        assert_eq!(
+            table.get("unknown").and_then(|value| value.as_str()),
+            Some("keep")
+        );
+        let config = load_config(&path).unwrap();
+        assert_eq!(config.lan_key.as_deref(), Some("generated-key-1234"));
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn malformed_config_is_rejected() {
+        let directory = temp_dir("malformed-config");
+        let path = directory.join("config.toml");
+        fs::write(&path, "port = [").unwrap();
+        assert!(load_config(&path).is_err());
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn config_supplies_launch_defaults() {
+        let config = Config {
+            lan_key: None,
+            port: Some(9090),
+            context: Some(131_072),
+        };
+        let options = LaunchOptions::from_env(test_paths(), &config);
+        assert_eq!(options.port, 9090);
+        assert_eq!(options.context, 131_072);
+    }
+
+    #[test]
+    fn stored_lan_key_is_used_only_for_lan_requests() {
+        let mut options = test_options();
+        let config = Config {
+            lan_key: Some("stored-key-123456".to_string()),
+            ..Config::default()
+        };
+
+        apply_config_lan_key(&mut options, &config);
+        assert_eq!(options.api_key, None);
+
+        options.lan = true;
+        options.address = Some("192.168.1.20".to_string());
+        apply_config_lan_key(&mut options, &config);
+        assert_eq!(options.api_key.as_deref(), Some("stored-key-123456"));
+
+        options.api_key = Some("explicit-key-1234".to_string());
+        apply_config_lan_key(&mut options, &config);
+        assert_eq!(options.api_key.as_deref(), Some("explicit-key-1234"));
+    }
+
+    #[test]
+    fn invalid_lan_options_are_rejected() {
+        let mut options = test_options();
+        options.address = Some("not-an-address".to_string());
+        assert!(finish_lan_options(&mut options).is_err());
+
+        let mut options = test_options();
+        options.api_key = Some("short key with spaces".to_string());
+        assert!(finish_lan_options(&mut options).is_err());
+    }
+
+    #[test]
+    fn lan_options_reach_engine_environment() {
+        let mut options = test_options();
+        options.port = 9090;
+        options.lan = true;
+        options.address = Some("192.168.1.20".to_string());
+        options.api_key = Some("explicit-key-1234".to_string());
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
+        let launch = planned_launch(model, &options);
+
+        assert_eq!(
+            launch.env.get("KEYHOLE_LAN_AT"),
+            Some(&"192.168.1.20".to_string())
+        );
+        assert_eq!(
+            launch.env.get("KEYHOLE_LAN_KEY"),
+            Some(&"explicit-key-1234".to_string())
+        );
+        let port = launch
+            .args
+            .iter()
+            .position(|argument| argument == "--port")
+            .unwrap();
+        assert_eq!(launch.args[port + 1], "9090");
     }
 }
