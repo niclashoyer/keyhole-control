@@ -450,8 +450,9 @@ pub fn validate_launch(
             .join(shard.name.as_str());
         if !path.is_file() {
             return Err(format!(
-                "model shard {} is missing; model downloads are not implemented yet",
-                path.display()
+                "model shard {} is missing; run 'keyhole-control pull {}' or place it in the models directory",
+                path.display(),
+                model.id
             ));
         }
     }
@@ -867,5 +868,28 @@ mod tests {
             .position(|argument| argument == "--port")
             .unwrap();
         assert_eq!(launch.args[port + 1], "9090");
+    }
+
+    #[test]
+    fn missing_shard_message_points_to_pull() {
+        let directory = temp_dir("missing-shard-message");
+        let mut options = test_options();
+        options.paths.models = directory.join("models");
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
+        let launch = planned_launch_with_hardware(model, &options, None);
+        let error = validate_launch(model, &options, &launch).unwrap_err();
+        let shard = model
+            .directory(&options.paths.models)
+            .join(model.shards[0].name.as_str());
+        assert_eq!(
+            error,
+            format!(
+                "model shard {} is missing; run 'keyhole-control pull {}' or place it in the models directory",
+                shard.display(),
+                model.id
+            )
+        );
+        let _ = fs::remove_dir_all(directory);
     }
 }
