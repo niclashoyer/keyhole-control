@@ -1,9 +1,8 @@
 # keyhole-control
 
-`keyhole-control` is a soft fork of the [Keyhole project](https://github.com/iTroy0/Keyhole) dashboard.
-It builds one Rust executable that starts the external `keyhole-engine` and shows the existing TUI.
-The TUI parses engine log lines and typed process events; it does not depend on `keyhole-cli` or its
-JSON lifecycle stream.
+`keyhole-control` is a wrapper for [`keyhole-engine`](https://github.com/iTroy0/Keyhole/tree/main/engine)
+that downloads models and fixtures, builds engine command line args, runs it and shows engine and system
+information in a terminal interface.
 
 Used as a local inference experiment, use at your own risk.
 
@@ -15,42 +14,23 @@ Keyhole changes its catalog, engine, wrapper, or fitting logic.
 ## Installation
 
 ```bash
-cargo install --path .
+cargo install --git https://github.com/niclashoyer/keyhole-control.git
 ```
 
 ## Usage
 
 ```bash
-keyhole-control list
-keyhole-control pull nemochonk-gsq-iq2xxs
 keyhole-control engine list
 keyhole-control engine download v0.1.35
 keyhole-control engine update
-keyhole-control serve nemochonk-gsq-iq2xxs
-keyhole-control serve nemochonk-gsq-iq2xxs --headless
+keyhole-control list
+keyhole-control pull nemochonk-gsq-iq3s
 keyhole-control serve nemochonk-gsq-iq3s --ctx 128k --port 9090
-keyhole-control serve nemochonk-gsq-iq3s --lan --lan-filter 192.168.1.20
 ```
 
 The model ids currently supported are the exact NemoChonk variants shown by `keyhole-control list`:
 `nemochonk-q4kxl`, `nemochonk-gsq-iq3xxs`, `nemochonk-gsq-iq3s`, `nemochonk-gsq-iq2s`,
 `nemochonk-gsq-iq2xs`, and `nemochonk-gsq-iq2xxs`.
-
-`keyhole-control serve` starts `keyhole-engine serve` directly. `--headless` runs the same supervisor and
-prints engine logs to stderr instead of opening the TUI. `q` or Ctrl-C requests a stop through the
-engine's `KEYHOLE_STOP` file, with signal cleanup if the engine does not exit.
-
-Each run writes its combined stdout/stderr to `logs/engine-<timestamp>-<pid>-<sequence>.log` in the
-data directory. If the engine exits unexpectedly, keyhole-control also copies that log and writes a
-self-contained `crashes/crash-<timestamp>-<pid>-<sequence>/report.md` report (with `engine.log` beside
-it) containing the keyhole-control and Keyhole engine versions, model, context, command, exit status,
-and engine output. Home paths, API keys/tokens/secrets, and sensitive environment assignments are
-redacted from the report; the archived `engine.log` remains unchanged for local debugging. The TUI
-automatically opens the **Crashes** tab on failure and shows the full report, report path, and archived-log
-path in its error state and log. The diagnostic asks users to submit the report to
-https://github.com/iTroy0/Keyhole/issues/new?template=BLANK_ISSUE. Press `r` to restart the engine.
-Headless mode prints the same diagnostic after a failure. A requested stop or a clean exit does not
-create a crash report.
 
 The engine, model shards, and Nemo warm-up fixture must be present before `serve`. Use
 `keyhole-control pull MODEL` to download the model shards and optional head/vision assets recorded in
@@ -78,11 +58,6 @@ used when LAN is enabled; `0.0.0.0` and `::` are rejected. With no filter, all l
 allowed. `KEYHOLE_LAN_AT` and `KEYHOLE_LAN_KEY` are also honored; an environment key enables LAN,
 while a filter or stored key alone does not.
 
-The Crashes tab (key `6`) shows the latest error diagnostics. The Connection tab (key `7`) shows the
-local API URL, LAN state and addresses, and API key.
-Local API access does not require authentication; LAN clients use `Authorization: Bearer KEY` or
-`x-api-key: KEY`. LAN access is not encrypted; use it only on a trusted network.
-
 ### Configuration
 
 `config.toml` is stored next to `models.toml` in the keyhole-control data directory. Set `KEYHOLE_CONTROL_CONFIG` to
@@ -103,14 +78,14 @@ a generated LAN key. On Unix, the file is written with user-only permissions.
 
 ## Asset paths
 
-By default, keyhole-control uses `$XDG_DATA_HOME/keyhole-control`, or `~/.local/share/keyhole-control` when `XDG_DATA_HOME` is
-unset:
+By default, keyhole-control uses `$XDG_DATA_HOME/keyhole-control`. When `XDG_DATA_HOME` is unset,
+this resolves to `~/.local/share/keyhole-control/`:
 
 ```text
 ~/.local/share/keyhole-control/
-├── models/
-├── bin/keyhole-engine
-├── fixtures/nemo-warm-1200.bin
+├── models/              # downloaded model shards and optional assets
+├── bin/                 # keyhole-engine executable
+├── fixtures/            # engine warm-up fixtures
 ├── engine.toml          # installed engine release metadata
 ├── .downloads/          # resumable model/engine downloads
 ├── models.toml          # editable model metadata
