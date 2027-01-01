@@ -1006,11 +1006,19 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
         } else {
             muted_style()
         };
-        let duration = request
-            .duration_s
-            .map(|value| format!("{value:.1}s"))
-            .unwrap_or_else(|| "n/a".into());
-        let duration_style = if request.duration_s.is_some() {
+        let format_duration = |value: Option<f64>| {
+            value
+                .map(|value| format!("{value:.1}s"))
+                .unwrap_or_else(|| "n/a".into())
+        };
+        let read_duration = format_duration(request.read_duration_s);
+        let read_duration_style = if request.read_duration_s.is_some() {
+            colored_style(YELLOW)
+        } else {
+            muted_style()
+        };
+        let write_duration = format_duration(request.write_duration_s);
+        let write_duration_style = if request.write_duration_s.is_some() {
             colored_style(CYAN)
         } else {
             muted_style()
@@ -1035,7 +1043,8 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
             cell(format_count(request.prompt_tokens), base_style()),
             cell(cached, cached_style),
             cell(format_count(request.output_tokens), output_style),
-            cell(duration, duration_style),
+            cell(read_duration, read_duration_style),
+            cell(write_duration, write_duration_style),
             cell(rate, rate_style),
         ])
     });
@@ -1043,11 +1052,12 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
         rows,
         [
             Constraint::Length(10),
-            Constraint::Min(12),
+            Constraint::Min(10),
             Constraint::Length(8),
             Constraint::Length(9),
             Constraint::Length(8),
-            Constraint::Length(10),
+            Constraint::Length(7),
+            Constraint::Length(7),
             Constraint::Length(8),
         ],
     )
@@ -1058,7 +1068,8 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
             "Prompt",
             "Cached %",
             "Output",
-            "Seconds",
+            "Read s",
+            "Write s",
             "tok/s",
         ])
         .style(
@@ -1069,7 +1080,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
         ),
     )
     .block(block)
-    .column_spacing(2)
+    .column_spacing(1)
     .style(base_style());
     frame.render_widget(table, area);
 }
@@ -1953,7 +1964,8 @@ mod tests {
                 prompt_tokens: Some(100),
                 cached_percent: Some(20.0),
                 output_tokens: Some(80),
-                duration_s: Some(2.0),
+                read_duration_s: Some(0.5),
+                write_duration_s: Some(1.5),
                 tok_per_sec: Some(40.0),
             },
             RequestRecord {
@@ -1962,7 +1974,8 @@ mod tests {
                 prompt_tokens: Some(50),
                 cached_percent: None,
                 output_tokens: Some(20),
-                duration_s: Some(1.0),
+                read_duration_s: None,
+                write_duration_s: Some(1.0),
                 tok_per_sec: Some(20.0),
             },
         ];
@@ -1993,9 +2006,14 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("Recent requests")));
         assert!(rows.iter().any(|row| row.contains("Time (UTC)")));
         assert!(rows.iter().any(|row| row.contains("Cached %")));
+        assert!(rows.iter().any(|row| row.contains("Read s")));
+        assert!(rows.iter().any(|row| row.contains("Write s")));
         assert!(rows.iter().any(|row| row.contains("12:34:56")));
         assert!(rows.iter().any(|row| row.contains("chatcmpl-2")));
         assert!(rows.iter().any(|row| row.contains("20.0%")));
+        assert!(rows.iter().any(|row| row.contains("0.5s")));
+        assert!(rows.iter().any(|row| row.contains("1.5s")));
+        assert!(rows.iter().any(|row| row.contains("1.0s")));
         assert!(rows.iter().any(|row| row.contains("40.0")));
     }
 
@@ -2009,7 +2027,8 @@ mod tests {
             prompt_tokens: Some(100),
             cached_percent: Some(20.0),
             output_tokens: Some(80),
-            duration_s: Some(2.0),
+            read_duration_s: Some(0.5),
+            write_duration_s: Some(1.5),
             tok_per_sec: Some(40.0),
         }];
         terminal
@@ -2042,6 +2061,8 @@ mod tests {
         assert_style("12:34:56", muted_style());
         assert_style("chatcmpl-1", emphasized_style(CYAN));
         assert_style("20.0%", colored_style(YELLOW));
+        assert_style("0.5s", colored_style(YELLOW));
+        assert_style("1.5s", colored_style(CYAN));
         assert_style("40.0", emphasized_style(GREEN));
     }
 

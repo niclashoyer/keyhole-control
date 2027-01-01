@@ -199,7 +199,10 @@ impl LogParser {
                 prompt_tokens: prompt,
                 cached_percent,
                 output_tokens: written,
-                duration_s: captures[8].parse::<f64>().ok(),
+                read_duration_s: captures
+                    .get(5)
+                    .and_then(|value| value.as_str().parse::<f64>().ok()),
+                write_duration_s: captures[8].parse::<f64>().ok(),
                 tok_per_sec,
             });
             if requests.len() > MAX_REQUESTS {
@@ -351,7 +354,8 @@ mod tests {
         assert_eq!(request.prompt_tokens, Some(100));
         assert_eq!(request.cached_percent, Some(20.0));
         assert_eq!(request.output_tokens, Some(80));
-        assert_eq!(request.duration_s, Some(2.0));
+        assert_eq!(request.read_duration_s, Some(4.0));
+        assert_eq!(request.write_duration_s, Some(2.0));
         assert_eq!(request.tok_per_sec, Some(40.0));
     }
 
@@ -368,6 +372,14 @@ mod tests {
             .requests()
             .iter()
             .all(|request| request.cached_percent.is_none()));
+        assert!(parser
+            .requests()
+            .iter()
+            .all(|request| request.read_duration_s.is_none()));
+        assert!(parser
+            .requests()
+            .iter()
+            .all(|request| request.write_duration_s == Some(1.0)));
         assert_eq!(parser.requests().first().unwrap().id, "request-1");
         assert_eq!(
             parser.requests().last().unwrap().id,
