@@ -10,8 +10,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Paragraph, Row, Scrollbar, ScrollbarOrientation, ScrollbarState, Table,
-        Wrap,
+        Block, BorderType, Borders, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+        ScrollbarState, Table, Wrap,
     },
     Frame,
 };
@@ -122,6 +122,7 @@ pub fn draw(
     let area = centered_area(frame.area(), MAX_DASHBOARD_WIDTH, MAX_DASHBOARD_HEIGHT);
     let outer = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style())
         .title("Keyhole Control");
@@ -223,6 +224,31 @@ fn draw_overview(
     snapshot: &Snapshot,
     logo_tick: u64,
 ) -> Vec<(Rect, Tab)> {
+    if area.width < 80 || area.height < 20 {
+        let show_logo = area.height >= 26;
+        let mut constraints = vec![Constraint::Min(4); 4];
+        if show_logo {
+            constraints.push(Constraint::Length(6));
+        }
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints(constraints)
+            .split(area);
+        draw_inference(frame, rows[0], &snapshot.inference);
+        draw_gpu(frame, rows[1], &snapshot.gpu);
+        draw_memory(frame, rows[2], &snapshot.memory);
+        draw_cpu(frame, rows[3], &snapshot.cpu, &snapshot.gpu);
+        if show_logo {
+            draw_logo(frame, rows[4], &snapshot.inference.state, logo_tick);
+        }
+        return vec![
+            (rows[0], Tab::Trends),
+            (rows[1], Tab::Hardware),
+            (rows[2], Tab::Hardware),
+            (rows[3], Tab::Hardware),
+        ];
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -340,6 +366,7 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
     let block = Block::default()
         .title("Live trends (last 90 samples)")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -388,6 +415,18 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
 }
 
 fn draw_hardware(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
+    if area.width < 80 || area.height < 20 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(4); 4])
+            .split(area);
+        draw_gpu_details(frame, rows[0], &snapshot.gpu);
+        draw_memory(frame, rows[1], &snapshot.memory);
+        draw_cpu(frame, rows[2], &snapshot.cpu, &snapshot.gpu);
+        draw_disk(frame, rows[3], &snapshot.disk);
+        return;
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -410,6 +449,7 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
     let block = Block::default()
         .title("Inference")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -514,6 +554,7 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
     let block = Block::default()
         .title("AMD GPU")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -565,6 +606,7 @@ fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
     let block = Block::default()
         .title("AMD GPU / hardware")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -640,6 +682,7 @@ fn draw_memory(frame: &mut Frame, area: Rect, memory: &MemoryStatus) {
     let block = Block::default()
         .title("System memory")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -697,6 +740,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
     let block = Block::default()
         .title("CPU")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -760,6 +804,7 @@ fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
     let block = Block::default()
         .title("Disk I/O")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -783,6 +828,7 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     let block = Block::default()
         .title(format!("Recent requests ({})", requests.len()))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     if requests.is_empty() {
@@ -854,6 +900,7 @@ fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
     let block = Block::default()
         .title("Connection / API")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -896,6 +943,7 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
     let block = Block::default()
         .title("Keyhole log (UTC)")
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .style(base_style())
         .border_style(border_style());
     let inner = block.inner(area);
@@ -1212,6 +1260,90 @@ mod tests {
         assert!(!symbols.contains('[') && !symbols.contains(']'));
         assert_eq!(buffer.content[0].symbol(), " ");
         assert_eq!(buffer.content[29].symbol(), " ");
+    }
+
+    #[test]
+    fn panels_use_rounded_borders() {
+        let backend = TestBackend::new(30, 7);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_connection(frame, Rect::new(0, 0, 30, 7), &ConnectionInfo::default());
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let height = buffer.area.height as usize;
+        assert_eq!(buffer.content[0].symbol(), "╭");
+        assert_eq!(buffer.content[width - 1].symbol(), "╮");
+        assert_eq!(buffer.content[(height - 1) * width].symbol(), "╰");
+        assert_eq!(buffer.content[height * width - 1].symbol(), "╯");
+    }
+
+    #[test]
+    fn compact_overview_stacks_panels() {
+        let backend = TestBackend::new(60, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_overview(frame, Rect::new(0, 0, 60, 24), &Snapshot::default(), 0);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let inference_row = rows
+            .iter()
+            .position(|row| row.contains("Inference"))
+            .unwrap();
+        let gpu_row = rows.iter().position(|row| row.contains("AMD GPU")).unwrap();
+        let memory_row = rows
+            .iter()
+            .position(|row| row.contains("System memory"))
+            .unwrap();
+        let cpu_row = rows.iter().position(|row| row.contains("CPU")).unwrap();
+        assert!(inference_row < gpu_row);
+        assert!(gpu_row < memory_row);
+        assert!(memory_row < cpu_row);
+    }
+
+    #[test]
+    fn compact_hardware_stacks_panels() {
+        let backend = TestBackend::new(60, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_hardware(frame, Rect::new(0, 0, 60, 24), &Snapshot::default());
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let gpu_row = rows
+            .iter()
+            .position(|row| row.contains("AMD GPU / hardware"))
+            .unwrap();
+        let memory_row = rows
+            .iter()
+            .position(|row| row.contains("System memory"))
+            .unwrap();
+        let cpu_row = rows.iter().position(|row| row.contains("CPU")).unwrap();
+        let disk_row = rows
+            .iter()
+            .position(|row| row.contains("Disk I/O"))
+            .unwrap();
+        assert!(gpu_row < memory_row);
+        assert!(memory_row < cpu_row);
+        assert!(cpu_row < disk_row);
     }
 
     #[test]
