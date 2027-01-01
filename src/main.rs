@@ -139,13 +139,13 @@ fn usage() -> &'static str {
     "Usage: keyhole-dashboard --keyhole EXECUTABLE -- [Keyhole args...]\n\
      \n\
      Options:\n\
-       --keyhole EXECUTABLE  Launch Keyhole and parse its CLI output (required)\n\
+       --keyhole EXECUTABLE  Launch keyhole-cli with JSON lifecycle output (required)\n\
        --poll-interval SECS  Hardware refresh interval (default: 2)\n\
        --context N          Total context size for the writing gauge (dashboard only; examples: 4096, 128k, 2m)\n\
        -h, --help            Show this help\n\
      \n\
      Example:\n\
-       keyhole-dashboard --keyhole keyhole -- --model /path/to/model\n\
+       keyhole-dashboard --keyhole keyhole-cli -- serve nemochonk-gsq-iq3s\n\
      \n\
      Controls: 1-5 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }
@@ -184,7 +184,7 @@ impl Collector {
 }
 
 fn run_tui(config: Config) -> Result<()> {
-    let (keyhole_process, log_receiver) =
+    let (keyhole_process, output) =
         keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
 
     let terminate = Arc::new(AtomicBool::new(false));
@@ -199,13 +199,7 @@ fn run_tui(config: Config) -> Result<()> {
     terminal.clear()?;
 
     let mut log_lines: Vec<LogEntry> = Vec::new();
-    let result = event_loop(
-        &mut terminal,
-        &config,
-        &terminate,
-        log_receiver,
-        &mut log_lines,
-    );
+    let result = event_loop(&mut terminal, &config, &terminate, output, &mut log_lines);
     drop(keyhole_process);
 
     let cleanup_result: Result<()> = (|| {
@@ -236,7 +230,7 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &Config,
     terminate: &Arc<AtomicBool>,
-    log_receiver: mpsc::Receiver<String>,
+    output: keyhole::KeyholeOutput,
     log_lines: &mut Vec<LogEntry>,
 ) -> Result<()> {
     let poll_interval = config.poll_interval;
@@ -292,7 +286,16 @@ fn event_loop(
         let mut should_draw = false;
         let log_page_size = ui::log_page_size(terminal.size()?.height);
 
-        while let Ok(line) = log_receiver.try_recv() {
+        while let Ok(event) = output.events.try_recv() {
+            if let Some(status) = log_parser.push_json(&event) {
+                log_status = status.clone();
+                snapshot.inference = status;
+                history.update(&snapshot);
+            }
+            should_draw = true;
+        }
+
+        while let Ok(line) = output.logs.try_recv() {
             let entry = LogEntry {
                 timestamp: utc_timestamp_now(),
                 line,
