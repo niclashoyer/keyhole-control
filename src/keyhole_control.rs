@@ -439,36 +439,71 @@ pub fn planned_launch_with_hardware(
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MissingAssets {
+    pub model_shards: Vec<PathBuf>,
+    pub engine: bool,
+    pub warmup: bool,
+}
+
+pub fn missing_launch_assets(
+    model: &Model,
+    options: &LaunchOptions,
+    launch: &Launch,
+) -> MissingAssets {
+    let model_shards = model
+        .shards
+        .iter()
+        .filter(|shard| {
+            !model
+                .directory(&options.paths.models)
+                .join(shard.name.as_str())
+                .is_file()
+        })
+        .map(|shard| {
+            model
+                .directory(&options.paths.models)
+                .join(shard.name.as_str())
+        })
+        .collect();
+    MissingAssets {
+        model_shards,
+        engine: launch.program.components().count() > 1 && !launch.program.is_file(),
+        warmup: !launch.warm_path.is_file(),
+    }
+}
+
 pub fn validate_launch(
     model: &Model,
     options: &LaunchOptions,
     launch: &Launch,
 ) -> Result<(), String> {
-    for shard in &model.shards {
-        let path = model
-            .directory(&options.paths.models)
-            .join(shard.name.as_str());
-        if !path.is_file() {
-            return Err(format!(
-                "model shard {} is missing; run 'keyhole-control pull {}' or place it in the models directory",
-                path.display(),
-                model.id
-            ));
-        }
+    let missing = missing_launch_assets(model, options, launch);
+    if missing.model_shards.is_empty() && !missing.engine && !missing.warmup {
+        return Ok(());
     }
-    if !launch.warm_path.is_file() {
-        return Err(format!(
-            "warm-up fixture {} is missing; provide KEYHOLE_CONTROL_WARM or place it in the keyhole-control data directory",
-            launch.warm_path.display()
+
+    let mut message = String::from("Missing required assets:");
+    for path in missing.model_shards {
+        message.push_str(&format!(
+            "\n  - model shard {} is missing; run 'keyhole-control pull {}' or place it in the models directory",
+            path.display(),
+            model.id
         ));
     }
-    if launch.program.components().count() > 1 && !launch.program.is_file() {
-        return Err(format!(
-            "keyhole-engine {} is missing; set KEYHOLE_CONTROL_ENGINE to an engine executable",
+    if missing.engine {
+        message.push_str(&format!(
+            "\n  - keyhole-engine {} is missing; download it with 'keyhole-control engine download', or set KEYHOLE_CONTROL_ENGINE to an existing executable",
             launch.program.display()
         ));
     }
-    Ok(())
+    if missing.warmup {
+        message.push_str(&format!(
+            "\n  - warm-up fixture {} is missing; download it with the engine using 'keyhole-control engine download', or set KEYHOLE_CONTROL_WARM to an existing fixture",
+            launch.warm_path.display()
+        ));
+    }
+    Err(message)
 }
 
 fn take_value(args: &[String], index: &mut usize) -> Result<String, String> {
@@ -882,14 +917,38 @@ mod tests {
         let shard = model
             .directory(&options.paths.models)
             .join(model.shards[0].name.as_str());
-        assert_eq!(
-            error,
-            format!(
-                "model shard {} is missing; run 'keyhole-control pull {}' or place it in the models directory",
-                shard.display(),
-                model.id
-            )
-        );
+        assert!(error.contains("Missing required assets:"));
+        assert!(error.contains(&format!("model shard {}", shard.display())));
+        assert!(error.contains(&format!("keyhole-control pull {}", model.id)));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cold_start_message_names_all_download_commands() {
+        let directory = temp_dir("cold-start");
+        let mut options = test_options();
+        options.paths = Paths {
+            data: directory.clone(),
+            catalog: directory.join("models.toml"),
+            config: directory.join("config.toml"),
+            models: directory.join("models"),
+            engine: directory.join("bin/keyhole-engine"),
+            warm: directory.join("fixtures/nemo-warm-1200.bin"),
+            run: directory.join("run"),
+        };
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq3s").unwrap();
+        let launch = planned_launch_with_hardware(model, &options, None);
+        let missing = missing_launch_assets(model, &options, &launch);
+        assert!(!missing.model_shards.is_empty());
+        assert!(missing.engine);
+        assert!(missing.warmup);
+
+        let error = validate_launch(model, &options, &launch).unwrap_err();
+        assert!(error.contains(&format!("keyhole-control pull {}", model.id)));
+        assert!(error.contains("keyhole-control engine download"));
+        assert!(error.contains("keyhole-engine"));
+        assert!(error.contains("warm-up fixture"));
         let _ = fs::remove_dir_all(directory);
     }
 }

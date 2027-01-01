@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,6 +16,69 @@ use crate::keyhole_control::Paths;
 const GITHUB_API: &str = "https://api.github.com/repos/iTroy0/Keyhole/releases?per_page=10";
 const ENGINE_EXECUTABLE: &str = "keyhole-engine";
 const WARMUP_FIXTURE: &str = "nemo-warm-1200.bin";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelAssetInfo {
+    pub id: String,
+    pub size_bytes: u64,
+    pub shards_present: usize,
+    pub shards_total: usize,
+    pub extras_present: usize,
+    pub extras_total: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AssetsInfo {
+    pub active_model: String,
+    pub models_path: String,
+    pub models: Vec<ModelAssetInfo>,
+    pub engine_version: Option<String>,
+    pub engine_present: bool,
+    pub warmup_present: bool,
+    pub engine_path: String,
+    pub warmup_path: String,
+}
+
+pub fn asset_info(paths: &Paths, catalog: &Catalog, active_model: &str) -> AssetsInfo {
+    let models = catalog
+        .models()
+        .iter()
+        .map(|model| {
+            let directory = model.directory(&paths.models);
+            let shards_present = model
+                .shards
+                .iter()
+                .filter(|shard| directory.join(&shard.name).is_file())
+                .count();
+            let extras = [&model.head, &model.vision]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            let extras_present = extras
+                .iter()
+                .filter(|extra| extra.local_path(&paths.models).is_file())
+                .count();
+            ModelAssetInfo {
+                id: model.id.clone(),
+                size_bytes: model.total_size(),
+                shards_present,
+                shards_total: model.shards.len(),
+                extras_present,
+                extras_total: extras.len(),
+            }
+        })
+        .collect();
+    AssetsInfo {
+        active_model: active_model.to_string(),
+        models_path: paths.models.display().to_string(),
+        models,
+        engine_version: installed_engine_version(paths, &paths.engine),
+        engine_present: paths.engine.is_file(),
+        warmup_present: paths.warm.is_file(),
+        engine_path: paths.engine.display().to_string(),
+        warmup_path: paths.warm.display().to_string(),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
@@ -69,6 +132,17 @@ impl Platform {
     }
 }
 
+pub fn engine_download_destination(paths: &Paths) -> Result<PathBuf> {
+    Ok(paths
+        .data
+        .join("bin")
+        .join(Platform::current()?.executable()))
+}
+
+pub fn warmup_download_destination(paths: &Paths) -> PathBuf {
+    paths.data.join("fixtures").join(WARMUP_FIXTURE)
+}
+
 #[derive(Debug)]
 struct FetchAsset {
     url: String,
@@ -97,7 +171,7 @@ pub fn pull_model(paths: &Paths, catalog: &Catalog, id: &str) -> Result<()> {
         model.directory(&paths.models).display()
     );
     for asset in assets {
-        download_file(&asset)?;
+        download_file_with_progress(&asset)?;
     }
     println!("{} is ready", model.id);
     Ok(())
@@ -597,6 +671,14 @@ fn remove_path(path: &Path) -> Result<()> {
 }
 
 fn download_file(asset: &FetchAsset) -> Result<()> {
+    download_file_inner(asset, false)
+}
+
+fn download_file_with_progress(asset: &FetchAsset) -> Result<()> {
+    download_file_inner(asset, true)
+}
+
+fn download_file_inner(asset: &FetchAsset, show_progress: bool) -> Result<()> {
     if asset.size == 0 {
         bail!("{} has no known size", asset.label);
     }
@@ -692,14 +774,16 @@ fn download_file(asset: &FetchAsset) -> Result<()> {
     let mut file = options
         .open(&part)
         .with_context(|| format!("failed to open {}", part.display()))?;
-    let copied = io::copy(
-        &mut response
-            .into_body()
-            .into_reader()
-            .take(remaining.saturating_add(1)),
-        &mut file,
-    )
-    .with_context(|| format!("failed while downloading {}", asset.label))?;
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(remaining.saturating_add(1));
+    let copied = if show_progress {
+        copy_with_progress(&mut reader, &mut file, initial, asset.size, &asset.label)?
+    } else {
+        io::copy(&mut reader, &mut file)
+            .with_context(|| format!("failed while downloading {}", asset.label))?
+    };
     file.sync_all().context("failed to flush downloaded file")?;
     if copied > remaining {
         bail!(
@@ -726,6 +810,59 @@ fn download_file(asset: &FetchAsset) -> Result<()> {
     replace_file(&part, destination)?;
     println!("Downloaded {} ({} bytes)", asset.label, asset.size);
     Ok(())
+}
+
+fn copy_with_progress(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    initial: u64,
+    total: u64,
+    label: &str,
+) -> Result<u64> {
+    let mut buffer = [0_u8; 1024 * 1024];
+    let mut copied = 0_u64;
+    let mut downloaded = initial;
+    let mut next_percent = download_percent(initial, total) + 10;
+    print_download_progress(label, downloaded, total);
+
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .with_context(|| format!("failed while downloading {label}"))?;
+        if count == 0 {
+            break;
+        }
+        writer
+            .write_all(&buffer[..count])
+            .with_context(|| format!("failed while downloading {label}"))?;
+        copied += count as u64;
+        downloaded += count as u64;
+
+        if downloaded < total {
+            let percent = download_percent(downloaded, total);
+            if percent >= next_percent {
+                print_download_progress(label, downloaded, total);
+                next_percent = (percent / 10 + 1) * 10;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn download_percent(downloaded: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 100;
+    }
+    let percent = (downloaded as u128 * 100) / total as u128;
+    percent.min(100) as u64
+}
+
+fn print_download_progress(label: &str, downloaded: u64, total: u64) {
+    println!(
+        "{label} progress: {downloaded}/{} bytes ({}%)",
+        total,
+        download_percent(downloaded, total)
+    );
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -904,5 +1041,67 @@ mod tests {
             Some("0.1.35".to_string())
         );
         assert_eq!(installed_engine_version(&paths, Path::new("/bin/sh")), None);
+    }
+
+    #[test]
+    fn progress_copy_preserves_bytes_and_calculates_percent() {
+        let input = vec![7_u8; 10];
+        let mut reader = std::io::Cursor::new(input);
+        let mut output = Vec::new();
+        let copied = copy_with_progress(&mut reader, &mut output, 5, 25, "test").unwrap();
+
+        assert_eq!(copied, 10);
+        assert_eq!(output, vec![7_u8; 10]);
+        assert_eq!(download_percent(5, 25), 20);
+        assert_eq!(download_percent(15, 25), 60);
+        assert_eq!(download_percent(u64::MAX, u64::MAX), 100);
+        assert_eq!(download_percent(0, 0), 100);
+    }
+
+    #[test]
+    fn asset_info_tracks_local_model_and_engine_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().to_path_buf();
+        let paths = Paths {
+            catalog: data.join("models.toml"),
+            config: data.join("config.toml"),
+            models: data.join("models"),
+            engine: data.join("bin/keyhole-engine"),
+            warm: data.join("fixtures/nemo-warm-1200.bin"),
+            run: data.join("run"),
+            data: data.clone(),
+        };
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq3s").unwrap();
+        let model_directory = model.directory(&paths.models);
+        fs::create_dir_all(&model_directory).unwrap();
+        fs::write(model_directory.join(&model.shards[0].name), b"shard").unwrap();
+        let head_path = model.head.as_ref().unwrap().local_path(&paths.models);
+        fs::create_dir_all(head_path.parent().unwrap()).unwrap();
+        fs::write(head_path, b"head").unwrap();
+        fs::create_dir_all(paths.engine.parent().unwrap()).unwrap();
+        fs::write(&paths.engine, b"engine").unwrap();
+        fs::create_dir_all(paths.warm.parent().unwrap()).unwrap();
+        fs::write(&paths.warm, b"warm").unwrap();
+        fs::write(
+            data.join("engine.toml"),
+            "version = \"0.1.35\"\nexecutable = \"keyhole-engine\"\narchive_sha256 = \"abc\"\nrelease_url = \"https://example.invalid/release\"\n",
+        )
+        .unwrap();
+
+        let info = asset_info(&paths, &catalog, &model.id);
+        let model_info = info
+            .models
+            .iter()
+            .find(|candidate| candidate.id == model.id)
+            .unwrap();
+        assert_eq!(model_info.shards_present, 1);
+        assert_eq!(model_info.shards_total, 1);
+        assert_eq!(model_info.extras_present, 1);
+        assert_eq!(model_info.extras_total, 2);
+        assert_eq!(info.active_model, model.id);
+        assert_eq!(info.engine_version.as_deref(), Some("0.1.35"));
+        assert!(info.engine_present);
+        assert!(info.warmup_present);
     }
 }

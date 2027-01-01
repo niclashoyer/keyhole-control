@@ -32,7 +32,8 @@ use signal_hook::{
     flag,
 };
 use std::{
-    env, io,
+    env,
+    io::{self, IsTerminal, Write},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -67,6 +68,40 @@ fn main() -> Result<()> {
     } else {
         run_tui(config)
     }
+}
+
+fn confirm_missing_downloads(
+    paths: &keyhole_control::Paths,
+    model_id: &str,
+    missing: &keyhole_control::MissingAssets,
+) -> Result<bool> {
+    let engine_destination = assets::engine_download_destination(paths).ok();
+    if (missing.engine && engine_destination.as_ref() != Some(&paths.engine))
+        || (missing.warmup && paths.warm != assets::warmup_download_destination(paths))
+        || !io::stdin().is_terminal()
+    {
+        return Ok(false);
+    }
+
+    let mut commands = Vec::new();
+    if !missing.model_shards.is_empty() {
+        commands.push(format!("keyhole-control pull {model_id}"));
+    }
+    if missing.engine || missing.warmup {
+        commands.push(String::from("keyhole-control engine download"));
+    }
+    println!("Missing required assets. Download them before starting the engine?");
+    for command in commands {
+        println!("  {command}");
+    }
+    print!("Download now? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 fn parse_args() -> Result<Option<Config>> {
@@ -149,10 +184,29 @@ fn parse_args() -> Result<Option<Config>> {
                 .ok_or_else(|| anyhow!("unknown model '{model_id}'"))?;
             options.paths.ensure().map_err(|error| anyhow!(error))?;
             let hardware = fit::Hardware::read();
-            let launch =
+            let mut launch =
                 keyhole_control::planned_launch_with_hardware(model, &options, hardware.as_ref());
-            keyhole_control::validate_launch(model, &options, &launch)
-                .map_err(|error| anyhow!(error))?;
+            if let Err(error) = keyhole_control::validate_launch(model, &options, &launch) {
+                let missing = keyhole_control::missing_launch_assets(model, &options, &launch);
+                if !confirm_missing_downloads(&options.paths, &model.id, &missing)? {
+                    return Err(anyhow!(error));
+                }
+                if !missing.model_shards.is_empty() {
+                    assets::pull_model(&options.paths, &models, &model.id)?;
+                }
+                if missing.engine || missing.warmup {
+                    let installed_version =
+                        assets::installed_engine_version(&options.paths, &options.paths.engine);
+                    assets::engine_download(&options.paths, installed_version.as_deref())?;
+                }
+                launch = keyhole_control::planned_launch_with_hardware(
+                    model,
+                    &options,
+                    hardware.as_ref(),
+                );
+                keyhole_control::validate_launch(model, &options, &launch)
+                    .map_err(|error| anyhow!(error))?;
+            }
             let model_name = model.id.clone();
             let connection = ui::ConnectionInfo {
                 port: options.port,
@@ -214,7 +268,7 @@ fn usage() -> &'static str {
      Model pulls use models.toml; engine downloads use verified Keyhole GitHub releases.\n\
      Rig locking is not implemented yet.\n\
      \n\
-     Controls: 1-7 select panes, Tab/Left/Right cycle tabs, r restarts after a crash, q or Ctrl-C quits."
+     Controls: 1-8 select panes, Tab/Left/Right cycle tabs, r restarts after a crash, q or Ctrl-C quits."
 }
 
 fn print_usage() {
@@ -474,6 +528,7 @@ fn event_loop(
     let mut last_logo_frame = Instant::now();
     let mut process_active = true;
     let mut restart_available = false;
+    let mut assets_info = assets::asset_info(&config.paths, &config.catalog, &config.model);
 
     let mut click_regions = {
         let mut regions = Vec::new();
@@ -483,6 +538,7 @@ fn event_loop(
                 &snapshot,
                 &history,
                 ui::TabData {
+                    assets: &assets_info,
                     log_lines: log_lines.as_slice(),
                     requests: log_parser.requests(),
                     connection: &config.connection,
@@ -778,12 +834,16 @@ fn event_loop(
         }
 
         if should_draw {
+            if selected_tab == ui::Tab::Assets {
+                assets_info = assets::asset_info(&config.paths, &config.catalog, &config.model);
+            }
             terminal.draw(|frame| {
                 click_regions = ui::draw(
                     frame,
                     &snapshot,
                     &history,
                     ui::TabData {
+                        assets: &assets_info,
                         log_lines: log_lines.as_slice(),
                         requests: log_parser.requests(),
                         connection: &config.connection,

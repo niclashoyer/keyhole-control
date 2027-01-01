@@ -1,4 +1,5 @@
 use crate::{
+    assets::AssetsInfo,
     history::History,
     model::{
         CpuStatus, DiskStatus, GpuStatus, InferenceState, InferenceStatus, LogEntry, MemoryStatus,
@@ -54,10 +55,11 @@ pub enum Tab {
     Log,
     Crashes,
     Connection,
+    Assets,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [
+    const ALL: [Tab; 8] = [
         Tab::Overview,
         Tab::Trends,
         Tab::Hardware,
@@ -65,6 +67,7 @@ impl Tab {
         Tab::Log,
         Tab::Crashes,
         Tab::Connection,
+        Tab::Assets,
     ];
 
     fn index(self) -> usize {
@@ -124,6 +127,7 @@ pub struct TabData<'a> {
     pub log_lines: &'a [LogEntry],
     pub requests: &'a [RequestRecord],
     pub connection: &'a ConnectionInfo,
+    pub assets: &'a AssetsInfo,
     pub log_scroll: usize,
     pub logo_tick: u64,
 }
@@ -173,6 +177,7 @@ pub fn draw(
         ),
         Tab::Requests => draw_requests(frame, rows[1], data.requests),
         Tab::Connection => draw_connection(frame, rows[1], data.connection),
+        Tab::Assets => draw_assets(frame, rows[1], data.assets),
     }
     let scroll_hint = if matches!(selected_tab, Tab::Log | Tab::Crashes) {
         "  Up/Down scroll"
@@ -184,7 +189,7 @@ pub fn draw(
     } else {
         ""
     };
-    let footer = format!("1-7/click panes  Tab/Left/Right tabs  q quit{scroll_hint}{restart_hint}");
+    let footer = format!("1-8/click panes  Tab/Left/Right tabs  q quit{scroll_hint}{restart_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
     regions
 }
@@ -211,6 +216,7 @@ fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) -> Vec<(Rect, Tab)
         "Log",
         "Crashes",
         "Connection",
+        "Assets",
     ];
     let mut spans = Vec::new();
     let mut regions = Vec::new();
@@ -1086,6 +1092,177 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     frame.render_widget(table, area);
 }
 
+fn draw_assets(frame: &mut Frame, area: Rect, info: &AssetsInfo) {
+    let block = Block::default()
+        .title("Assets / Downloads")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled("Models", emphasized_style(ORANGE)),
+        Span::styled(format!("  {}", info.models_path), muted_style()),
+    ])];
+    for model in &info.models {
+        let active = model.id == info.active_model;
+        let shards_ready = model.shards_present == model.shards_total;
+        let mut spans = vec![
+            Span::styled(
+                if active { "* " } else { "  " },
+                if active {
+                    emphasized_style(CYAN)
+                } else {
+                    muted_style()
+                },
+            ),
+            Span::styled(
+                model.id.clone(),
+                if active {
+                    emphasized_style(CYAN)
+                } else {
+                    base_style()
+                },
+            ),
+            Span::styled(
+                format!("  {}  ", gib(model.size_bytes)),
+                if shards_ready {
+                    emphasized_style(GREEN)
+                } else {
+                    muted_style()
+                },
+            ),
+            Span::styled(
+                if shards_ready {
+                    "ready"
+                } else {
+                    "pull required"
+                },
+                if shards_ready {
+                    emphasized_style(GREEN)
+                } else {
+                    colored_style(YELLOW)
+                },
+            ),
+            Span::styled(
+                format!("  shards {}/{}", model.shards_present, model.shards_total),
+                muted_style(),
+            ),
+        ];
+        if model.extras_total > 0 {
+            spans.push(Span::styled(
+                format!("  optional {}/{}", model.extras_present, model.extras_total),
+                muted_style(),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    let active_model = if info.active_model.is_empty() {
+        "MODEL"
+    } else {
+        info.active_model.as_str()
+    };
+    let active_model_missing = info
+        .models
+        .iter()
+        .any(|model| model.id == info.active_model && model.shards_present < model.shards_total);
+    if active_model_missing {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Missing model assets: run 'keyhole-control pull {active_model}' before serve."
+            ),
+            colored_style(YELLOW),
+        )));
+    }
+    if !info.engine_present || !info.warmup_present {
+        lines.push(Line::from(Span::styled(
+            "Missing engine/fixture: run 'keyhole-control engine download' before serve.",
+            colored_style(YELLOW),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled("", base_style())));
+    lines.push(Line::from(Span::styled(
+        "Keyhole engine",
+        emphasized_style(ORANGE),
+    )));
+    lines.push(labeled_with_style(
+        "Version",
+        info.engine_version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string()),
+        if info.engine_version.is_some() {
+            colored_style(CYAN)
+        } else {
+            muted_style()
+        },
+    ));
+    lines.push(labeled_with_style(
+        "Executable",
+        if info.engine_present {
+            "present".to_string()
+        } else {
+            "download required".to_string()
+        },
+        if info.engine_present {
+            emphasized_style(GREEN)
+        } else {
+            colored_style(YELLOW)
+        },
+    ));
+    lines.push(labeled_with_style(
+        "Warm-up fixture",
+        if info.warmup_present {
+            "present".to_string()
+        } else {
+            "download with engine".to_string()
+        },
+        if info.warmup_present {
+            emphasized_style(GREEN)
+        } else {
+            colored_style(YELLOW)
+        },
+    ));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", info.engine_path),
+        muted_style(),
+    )));
+    lines.push(Line::from(Span::styled(
+        format!("  {}", info.warmup_path),
+        muted_style(),
+    )));
+
+    lines.push(Line::from(Span::styled("", base_style())));
+    lines.push(Line::from(Span::styled(
+        "Download commands",
+        emphasized_style(ORANGE),
+    )));
+    for command in [
+        "keyhole-control pull MODEL",
+        "keyhole-control engine list",
+        "keyhole-control engine download [VERSION]",
+        "keyhole-control engine update",
+    ] {
+        lines.push(Line::from(Span::styled(
+            format!("  {command}"),
+            colored_style(CYAN),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        "Assets are read-only; serve offers confirmed downloads for missing assets.",
+        muted_style(),
+    )));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(base_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
     let block = Block::default()
         .title("Connection / API")
@@ -1571,6 +1748,7 @@ mod tests {
             &Snapshot::default(),
             &History::default(),
             TabData {
+                assets: &AssetsInfo::default(),
                 log_lines: &log_lines,
                 requests: &[],
                 connection: &ConnectionInfo::default(),
@@ -1787,6 +1965,7 @@ mod tests {
                     &snapshot,
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -1919,6 +2098,7 @@ mod tests {
                     &Snapshot::default(),
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &connection,
@@ -1950,8 +2130,129 @@ mod tests {
         assert_eq!(Tab::from_digit('5'), Some(Tab::Log));
         assert_eq!(Tab::from_digit('6'), Some(Tab::Crashes));
         assert_eq!(Tab::from_digit('7'), Some(Tab::Connection));
+        assert_eq!(Tab::from_digit('8'), Some(Tab::Assets));
         assert_eq!(Tab::from_digit('0'), None);
-        assert_eq!(Tab::from_digit('8'), None);
+        assert_eq!(Tab::from_digit('9'), None);
+    }
+
+    #[test]
+    fn assets_tab_shows_model_and_engine_status() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let assets = AssetsInfo {
+            active_model: "nemochonk-gsq-iq3s".to_string(),
+            models_path: "/models".to_string(),
+            models: vec![
+                crate::assets::ModelAssetInfo {
+                    id: "nemochonk-gsq-iq3s".to_string(),
+                    size_bytes: 37_009_231_456,
+                    shards_present: 1,
+                    shards_total: 1,
+                    extras_present: 0,
+                    extras_total: 2,
+                },
+                crate::assets::ModelAssetInfo {
+                    id: "nemochonk-q4kxl".to_string(),
+                    size_bytes: 53_382_844_864,
+                    shards_present: 1,
+                    shards_total: 2,
+                    extras_present: 2,
+                    extras_total: 2,
+                },
+            ],
+            engine_version: Some("0.1.35".to_string()),
+            engine_present: true,
+            warmup_present: false,
+            engine_path: "/engine".to_string(),
+            warmup_path: "/warm".to_string(),
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_assets(frame, area, &assets);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("Assets / Downloads"));
+        assert!(content.contains("nemochonk-gsq-iq3s"));
+        assert!(content.contains("ready"));
+        assert!(content.contains("pull required"));
+        assert!(content.contains("optional 0/2"));
+        assert!(content.contains("0.1.35"));
+        assert!(content.contains("Warm-up fixture"));
+        assert!(content.contains("download with engine"));
+        assert!(!content.contains("Missing model assets:"));
+        assert!(content.contains("Missing engine/fixture:"));
+        assert!(content.contains("keyhole-control pull MODEL"));
+        assert!(content.contains("keyhole-control engine download [VERSION]"));
+
+        let width = buffer.area.width as usize;
+        let size_styles = |model_id: &str, size_bytes: u64| {
+            let row = buffer
+                .content
+                .chunks(width)
+                .find(|row| {
+                    row.iter()
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                        .contains(model_id)
+                })
+                .unwrap();
+            let size = gib(size_bytes);
+            let size_len = size.chars().count();
+            let symbols: Vec<String> = row.iter().map(|cell| cell.symbol().to_string()).collect();
+            let start = symbols
+                .windows(size_len)
+                .position(|window| window.concat() == size)
+                .unwrap();
+            row[start..start + size_len]
+                .iter()
+                .map(|cell| (cell.fg, cell.modifier))
+                .collect::<Vec<_>>()
+        };
+        assert!(size_styles("nemochonk-gsq-iq3s", 37_009_231_456)
+            .iter()
+            .all(|(fg, modifier)| *fg == GREEN && modifier.contains(Modifier::BOLD)));
+        assert!(size_styles("nemochonk-q4kxl", 53_382_844_864)
+            .iter()
+            .all(|(fg, _)| *fg == MUTED));
+    }
+
+    #[test]
+    fn assets_tab_shows_pull_hint_for_missing_active_model() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let assets = AssetsInfo {
+            active_model: "nemochonk-gsq-iq3s".to_string(),
+            models: vec![crate::assets::ModelAssetInfo {
+                id: "nemochonk-gsq-iq3s".to_string(),
+                shards_present: 0,
+                shards_total: 1,
+                ..Default::default()
+            }],
+            engine_present: true,
+            warmup_present: true,
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_assets(frame, area, &assets);
+            })
+            .unwrap();
+
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(content.contains(
+            "Missing model assets: run 'keyhole-control pull nemochonk-gsq-iq3s' before serve."
+        ));
     }
 
     #[test]
@@ -1987,6 +2288,7 @@ mod tests {
                     &Snapshot::default(),
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &requests,
                         connection: &ConnectionInfo::default(),
@@ -2094,6 +2396,7 @@ mod tests {
                     &Snapshot::default(),
                     &history,
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2238,6 +2541,7 @@ mod tests {
                     &snapshot,
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2286,6 +2590,7 @@ mod tests {
                     &snapshot,
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2335,6 +2640,7 @@ mod tests {
                     &snapshot,
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2412,6 +2718,7 @@ mod tests {
                     &Snapshot::default(),
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &lines,
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2479,6 +2786,7 @@ mod tests {
                     &snapshot,
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2592,6 +2900,7 @@ mod tests {
                     &Snapshot::default(),
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
@@ -2658,6 +2967,7 @@ mod tests {
                     &Snapshot::default(),
                     &History::default(),
                     TabData {
+                        assets: &AssetsInfo::default(),
                         log_lines: &[],
                         requests: &[],
                         connection: &ConnectionInfo::default(),
