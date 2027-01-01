@@ -37,8 +37,7 @@ are missing, `serve` lists all missing items and the corresponding `pull` / `eng
 On an interactive terminal, it can offer to run those downloads after explicit confirmation; otherwise
 it exits without downloading. Use `keyhole-control pull MODEL` to download the model shards and optional
 head/vision assets recorded in `models.toml`. Downloads use the pinned Hugging Face repository and
-revision, resume partial `.part` files, and verify SHA-256 before moving them into place. Model pulls
-print periodic byte and percentage progress during active downloads.
+revision.
 
 Use `keyhole-control engine list` to list recent Keyhole releases, `keyhole-control engine download
 [VERSION]` to install a release (the latest one if VERSION is omitted), and `keyhole-control engine

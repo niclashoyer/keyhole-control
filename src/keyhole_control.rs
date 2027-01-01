@@ -609,13 +609,55 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     Ok((model_id.clone(), options))
 }
 
-pub fn print_list(catalog: &Catalog) {
-    for model in catalog.models() {
-        println!("{} ({} bytes)", model.id, model.total_size());
-        for shard in &model.shards {
-            println!("  {} {}", shard.name, model.download_url(shard));
-        }
+fn format_list(catalog: &Catalog) -> String {
+    let rows = catalog
+        .models()
+        .iter()
+        .map(|model| {
+            (
+                model.id.clone(),
+                format!(
+                    "{:.1} GiB",
+                    model.total_size() as f64 / 1024.0 / 1024.0 / 1024.0
+                ),
+                model.shards.len().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let id_width = rows
+        .iter()
+        .map(|row| row.0.len())
+        .max()
+        .unwrap_or(0)
+        .max("MODEL".len());
+    let size_width = rows
+        .iter()
+        .map(|row| row.1.len())
+        .max()
+        .unwrap_or(0)
+        .max("SIZE".len());
+    let shards_width = rows
+        .iter()
+        .map(|row| row.2.len())
+        .max()
+        .unwrap_or(0)
+        .max("SHARDS".len());
+
+    let mut lines = vec![format!(
+        "{:<id_width$}  {:>size_width$}  {:>shards_width$}",
+        "MODEL", "SIZE", "SHARDS"
+    )];
+    for (id, size, shards) in rows {
+        lines.push(format!(
+            "{:<id_width$}  {:>size_width$}  {:>shards_width$}",
+            id, size, shards
+        ));
     }
+    lines.join("\n")
+}
+
+pub fn print_list(catalog: &Catalog) {
+    println!("{}", format_list(catalog));
 }
 
 #[cfg(test)]
@@ -658,6 +700,46 @@ mod tests {
             sampling: "model".to_string(),
             park: "2".to_string(),
         }
+    }
+
+    #[test]
+    fn list_output_is_aligned_and_omits_urls() {
+        let catalog = Catalog::parse(
+            r#"[[models]]
+id = "short"
+file_id = "short"
+folder = "short"
+repo = "example/short"
+revision = "one"
+[[models.shards]]
+name = "short.gguf"
+size = 1073741824
+sha256 = "abc"
+[[models]]
+id = "long-model"
+file_id = "long"
+folder = "long"
+repo = "example/long"
+revision = "two"
+[[models.shards]]
+name = "long-1.gguf"
+size = 1073741824
+sha256 = "def"
+[[models.shards]]
+name = "long-2.gguf"
+size = 1073741824
+sha256 = "ghi"
+"#,
+        )
+        .unwrap();
+
+        let output = format_list(&catalog);
+        assert_eq!(
+            output,
+            "MODEL          SIZE  SHARDS\nshort       1.0 GiB       1\nlong-model  2.0 GiB       2"
+        );
+        assert!(!output.contains("https://"));
+        assert!(!output.contains("example/"));
     }
 
     #[test]

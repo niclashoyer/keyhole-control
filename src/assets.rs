@@ -737,9 +737,11 @@ fn download_file_inner(asset: &FetchAsset, show_progress: bool) -> Result<()> {
         .call()
         .with_context(|| format!("failed to download {}", asset.url))?;
     let append = resume > 0 && response.status().as_u16() == 206;
-    if resume > 0 && !append {
+    if append {
+        println!("Resuming {} from {} bytes", asset.label, resume);
+    } else if resume > 0 {
         println!(
-            "Server did not honor the resume range for {}; restarting",
+            "Server did not honor the resume range for {}; restarting from 0 bytes",
             asset.label
         );
     }
@@ -779,7 +781,15 @@ fn download_file_inner(asset: &FetchAsset, show_progress: bool) -> Result<()> {
         .into_reader()
         .take(remaining.saturating_add(1));
     let copied = if show_progress {
-        copy_with_progress(&mut reader, &mut file, initial, asset.size, &asset.label)?
+        let mut progress = io::stdout();
+        copy_with_progress(
+            &mut reader,
+            &mut file,
+            initial,
+            asset.size,
+            &asset.label,
+            &mut progress,
+        )?
     } else {
         io::copy(&mut reader, &mut file)
             .with_context(|| format!("failed while downloading {}", asset.label))?
@@ -812,41 +822,112 @@ fn download_file_inner(asset: &FetchAsset, show_progress: bool) -> Result<()> {
     Ok(())
 }
 
+const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct ProgressLine<'a> {
+    output: &'a mut dyn Write,
+    width: usize,
+}
+
+impl ProgressLine<'_> {
+    fn write(&mut self, text: &str) -> Result<()> {
+        let width = text.chars().count();
+        let padding = self.width.saturating_sub(width);
+        write!(&mut *self.output, "\r{text}{}", " ".repeat(padding))
+            .context("failed to write download progress")?;
+        self.output
+            .flush()
+            .context("failed to flush download progress")?;
+        self.width = self.width.max(width);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        writeln!(&mut *self.output).context("failed to finish download progress")?;
+        self.output
+            .flush()
+            .context("failed to flush download progress")
+    }
+}
+
 fn copy_with_progress(
     reader: &mut impl Read,
     writer: &mut impl Write,
     initial: u64,
     total: u64,
     label: &str,
+    progress: &mut impl Write,
 ) -> Result<u64> {
     let mut buffer = [0_u8; 1024 * 1024];
+    let started = std::time::Instant::now();
+    let mut next_update = started + PROGRESS_INTERVAL;
     let mut copied = 0_u64;
     let mut downloaded = initial;
-    let mut next_percent = download_percent(initial, total) + 10;
-    print_download_progress(label, downloaded, total);
+    let mut last_reported = initial;
+    let mut progress_line = ProgressLine {
+        output: progress,
+        width: 0,
+    };
+    print_download_progress(
+        &mut progress_line,
+        label,
+        downloaded,
+        total,
+        copied,
+        started.elapsed().as_secs_f64(),
+    )?;
 
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .with_context(|| format!("failed while downloading {label}"))?;
-        if count == 0 {
-            break;
-        }
-        writer
-            .write_all(&buffer[..count])
-            .with_context(|| format!("failed while downloading {label}"))?;
-        copied += count as u64;
-        downloaded += count as u64;
+    let result = (|| -> Result<u64> {
+        loop {
+            let count = reader
+                .read(&mut buffer)
+                .with_context(|| format!("failed while downloading {label}"))?;
+            if count == 0 {
+                break;
+            }
+            writer
+                .write_all(&buffer[..count])
+                .with_context(|| format!("failed while downloading {label}"))?;
+            copied += count as u64;
+            downloaded += count as u64;
 
-        if downloaded < total {
-            let percent = download_percent(downloaded, total);
-            if percent >= next_percent {
-                print_download_progress(label, downloaded, total);
-                next_percent = (percent / 10 + 1) * 10;
+            let now = std::time::Instant::now();
+            if now >= next_update {
+                print_download_progress(
+                    &mut progress_line,
+                    label,
+                    downloaded,
+                    total,
+                    copied,
+                    now.duration_since(started).as_secs_f64(),
+                )?;
+                last_reported = downloaded;
+                next_update = now + PROGRESS_INTERVAL;
             }
         }
+        if downloaded != last_reported {
+            print_download_progress(
+                &mut progress_line,
+                label,
+                downloaded,
+                total,
+                copied,
+                started.elapsed().as_secs_f64(),
+            )?;
+        }
+        Ok(copied)
+    })();
+    let finish_result = progress_line.finish();
+    match result {
+        Ok(copied) => {
+            finish_result?;
+            Ok(copied)
+        }
+        Err(error) => {
+            let _ = finish_result;
+            Err(error)
+        }
     }
-    Ok(copied)
 }
 
 fn download_percent(downloaded: u64, total: u64) -> u64 {
@@ -857,12 +938,44 @@ fn download_percent(downloaded: u64, total: u64) -> u64 {
     percent.min(100) as u64
 }
 
-fn print_download_progress(label: &str, downloaded: u64, total: u64) {
-    println!(
-        "{label} progress: {downloaded}/{} bytes ({}%)",
-        total,
-        download_percent(downloaded, total)
-    );
+fn progress_bar(percent: u64, width: usize) -> String {
+    let filled = ((percent.min(100) as usize * width) / 100).min(width);
+    format!("[{}{}]", "=".repeat(filled), "-".repeat(width - filled))
+}
+
+fn format_transfer_rate(bytes: u64, seconds: f64) -> String {
+    if bytes == 0 || seconds <= 0.0 {
+        return "0 B/s".to_string();
+    }
+    let mut rate = bytes as f64 / seconds;
+    let units = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s"];
+    let mut unit = 0;
+    while rate >= 1024.0 && unit + 1 < units.len() {
+        rate /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{rate:.0} B/s")
+    } else {
+        format!("{rate:.1} {}", units[unit])
+    }
+}
+
+fn print_download_progress(
+    progress: &mut ProgressLine<'_>,
+    label: &str,
+    downloaded: u64,
+    total: u64,
+    copied: u64,
+    elapsed_seconds: f64,
+) -> Result<()> {
+    let percent = download_percent(downloaded, total);
+    let rate = format_transfer_rate(copied, elapsed_seconds);
+    progress.write(&format!(
+        "{label} {} {percent:3}% {downloaded}/{} bytes, {rate}",
+        progress_bar(percent, 20),
+        total
+    ))
 }
 
 fn suffixed(path: &Path, suffix: &str) -> PathBuf {
@@ -1048,7 +1161,9 @@ mod tests {
         let input = vec![7_u8; 10];
         let mut reader = std::io::Cursor::new(input);
         let mut output = Vec::new();
-        let copied = copy_with_progress(&mut reader, &mut output, 5, 25, "test").unwrap();
+        let mut progress = Vec::new();
+        let copied =
+            copy_with_progress(&mut reader, &mut output, 5, 25, "test", &mut progress).unwrap();
 
         assert_eq!(copied, 10);
         assert_eq!(output, vec![7_u8; 10]);
@@ -1056,6 +1171,112 @@ mod tests {
         assert_eq!(download_percent(15, 25), 60);
         assert_eq!(download_percent(u64::MAX, u64::MAX), 100);
         assert_eq!(download_percent(0, 0), 100);
+        let progress = String::from_utf8(progress).unwrap();
+        assert!(progress.contains("20% 5/25 bytes, 0 B/s"));
+        assert!(progress.contains("60% 15/25 bytes"));
+        assert!(progress.contains("/s"));
+    }
+
+    #[test]
+    fn progress_copy_reports_completion_with_bar_and_rate() {
+        let mut reader = std::io::Cursor::new(vec![7_u8; 10]);
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+        copy_with_progress(&mut reader, &mut output, 0, 10, "test", &mut progress).unwrap();
+
+        let progress = String::from_utf8(progress).unwrap();
+        assert!(progress.contains("100% 10/10 bytes"));
+        assert!(progress.contains("[====================]"));
+        assert!(progress.contains("/s"));
+        assert!(progress.starts_with('\r'));
+        assert_eq!(progress.matches('\n').count(), 1);
+        assert_eq!(progress_bar(50, 20), "[==========----------]");
+        assert_eq!(format_transfer_rate(2 * 1024 * 1024, 2.0), "1.0 MiB/s");
+        assert_eq!(format_transfer_rate(0, 2.0), "0 B/s");
+    }
+
+    #[test]
+    fn progress_updates_after_interval_on_same_line() {
+        struct SlowReader {
+            sent: bool,
+        }
+
+        impl Read for SlowReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent {
+                    return Ok(0);
+                }
+                std::thread::sleep(PROGRESS_INTERVAL + std::time::Duration::from_millis(50));
+                self.sent = true;
+                buffer[..1024].fill(7);
+                Ok(1024)
+            }
+        }
+
+        let mut reader = SlowReader { sent: false };
+        let mut output = Vec::new();
+        let mut progress = Vec::new();
+        copy_with_progress(&mut reader, &mut output, 0, 2048, "test", &mut progress).unwrap();
+
+        let progress = String::from_utf8(progress).unwrap();
+        assert!(progress.contains("1024/2048 bytes"));
+        assert!(progress.matches('\r').count() >= 2);
+        assert_eq!(progress.matches('\n').count(), 1);
+
+        let mut rendered = Vec::new();
+        {
+            let mut line = ProgressLine {
+                output: &mut rendered,
+                width: 0,
+            };
+            line.write("first").unwrap();
+            line.write("x").unwrap();
+            line.finish().unwrap();
+        }
+        assert_eq!(String::from_utf8(rendered).unwrap(), "\rfirst\rx    \n");
+    }
+
+    #[test]
+    fn resumed_download_uses_part_file_and_finishes() {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = vec![7_u8; 10];
+        let body_hash = hex_digest(&Sha256::digest(&body));
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("model");
+        let part = suffixed(&destination, ".part");
+        fs::write(&part, &body[..5]).unwrap();
+        let asset = FetchAsset {
+            url: format!("http://{address}/model"),
+            destination: destination.clone(),
+            size: body.len() as u64,
+            sha256: body_hash,
+            label: "local model".to_string(),
+        };
+        let response_body = body.clone();
+        let (request_tx, request_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let count = stream.read(&mut request).unwrap();
+            request_tx
+                .send(String::from_utf8_lossy(&request[..count]).to_string())
+                .unwrap();
+            let header = "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&response_body[5..]).unwrap();
+        });
+
+        download_file(&asset).unwrap();
+        server.join().unwrap();
+        let request = request_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(request.contains("range: bytes=5-"));
+        assert_eq!(fs::read(destination).unwrap(), body);
+        assert!(!part.exists());
     }
 
     #[test]
