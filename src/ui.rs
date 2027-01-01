@@ -11,8 +11,8 @@ use ratatui::{
     symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Axis, Block, BorderType, Borders, Chart, Dataset, GraphType, Paragraph, Row, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Table, Wrap,
+        Axis, Block, BorderType, Borders, Cell, Chart, Dataset, GraphType, Paragraph, Row,
+        Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Wrap,
     },
     Frame,
 };
@@ -94,6 +94,14 @@ fn muted_style() -> Style {
 
 fn border_style() -> Style {
     Style::default().fg(BORDER).bg(BACKGROUND)
+}
+
+fn colored_style(color: Color) -> Style {
+    Style::default().fg(color).bg(BACKGROUND)
+}
+
+fn emphasized_style(color: Color) -> Style {
+    colored_style(color).add_modifier(Modifier::BOLD)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -421,7 +429,7 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
             height: 1,
         };
         frame.render_widget(
-            Paragraph::new(format!("{title}: {}", metric_stats(values, unit))).style(base_style()),
+            Paragraph::new(metric_line(title, values, unit, *color)).style(base_style()),
             label_area,
         );
         let spark = if values.is_empty() {
@@ -487,7 +495,7 @@ fn draw_trend_chart(
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
     frame.render_widget(
-        Paragraph::new(format!("{title}: {}", metric_stats(values, unit))).style(base_style()),
+        Paragraph::new(metric_line(title, values, unit, color)).style(base_style()),
         rows[0],
     );
     let chart_area = rows[1];
@@ -593,9 +601,9 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let state_style = match status.state {
-        InferenceState::Offline | InferenceState::Error => Style::default().fg(RED).bg(BACKGROUND),
-        InferenceState::Writing => Style::default().fg(GREEN).bg(BACKGROUND),
-        _ => Style::default().fg(CYAN).bg(BACKGROUND),
+        InferenceState::Offline | InferenceState::Error => emphasized_style(RED),
+        InferenceState::Writing => emphasized_style(GREEN),
+        _ => emphasized_style(CYAN),
     };
     let info_rows = if inner.height >= 6 {
         4
@@ -655,8 +663,12 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
             Span::styled("State: ".to_string(), muted_style()),
             Span::styled(status.state.as_str(), state_style),
         ]),
-        labeled("Model", status.model.clone()),
-        labeled("Throughput", format_rate(status.tok_per_sec)),
+        labeled_with_style("Model", status.model.clone(), emphasized_style(CYAN)),
+        labeled_with_style(
+            "Throughput",
+            format_rate(status.tok_per_sec),
+            emphasized_style(GREEN),
+        ),
         labeled(tokens_label, tokens_value),
     ];
     lines.truncate(info_rows as usize);
@@ -673,12 +685,16 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
         String::new(),
         inference_gauge_color(&status.state),
     );
-    let mut remaining = vec![labeled("Requests", format_count(status.requests))];
+    let mut remaining = vec![labeled_with_style(
+        "Requests",
+        format_count(status.requests),
+        emphasized_style(CYAN),
+    )];
     if let (Some(vram), Some(ram)) = (status.experts_vram, status.experts_ram) {
         remaining.push(labeled("Experts", format!("{vram} in VRAM, {ram} in RAM")));
     }
     if let Some(error) = &status.error {
-        remaining.push(labeled("Error", error.clone()));
+        remaining.push(error_line(error));
     }
     frame.render_widget(
         Paragraph::new(remaining)
@@ -707,7 +723,7 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         ])
         .split(inner);
     frame.render_widget(
-        Paragraph::new(gpu.name.clone()).style(base_style()),
+        Paragraph::new(gpu.name.clone()).style(emphasized_style(CYAN)),
         rows[0],
     );
 
@@ -730,7 +746,7 @@ fn draw_gpu(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         labeled("Fan", format_fan_rpm(gpu.fan_rpm)),
     ];
     if let Some(error) = &gpu.error {
-        details.push(labeled("Error", error.clone()));
+        details.push(error_line(error));
     }
     frame.render_widget(
         Paragraph::new(details)
@@ -760,7 +776,7 @@ fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         ])
         .split(inner);
     frame.render_widget(
-        Paragraph::new(gpu.name.clone()).style(base_style()),
+        Paragraph::new(gpu.name.clone()).style(emphasized_style(CYAN)),
         rows[0],
     );
     render_gauge(
@@ -806,7 +822,7 @@ fn draw_gpu_details(frame: &mut Frame, area: Rect, gpu: &GpuStatus) {
         labeled("PCIe", pcie),
     ];
     if let Some(error) = &gpu.error {
-        details.push(labeled("Error", error.clone()));
+        details.push(error_line(error));
     }
     frame.render_widget(
         Paragraph::new(details)
@@ -857,7 +873,7 @@ fn draw_memory(frame: &mut Frame, area: Rect, memory: &MemoryStatus) {
         ),
     ];
     if let Some(error) = &memory.error {
-        lines.push(labeled("Error", error.clone()));
+        lines.push(error_line(error));
     }
     frame.render_widget(
         Paragraph::new(lines)
@@ -892,7 +908,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
         ])
         .split(inner);
     frame.render_widget(
-        Paragraph::new(cpu.name.clone()).style(base_style()),
+        Paragraph::new(cpu.name.clone()).style(emphasized_style(CYAN)),
         rows[0],
     );
 
@@ -918,7 +934,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
         labeled("System est. (CPU+GPU)", format_power(system_power, None)),
     ];
     if let Some(error) = &cpu.error {
-        details.push(labeled("Error", error.clone()));
+        details.push(error_line(error));
     } else {
         let summary = match (
             cpu.per_core_min_percent,
@@ -952,7 +968,7 @@ fn draw_disk(frame: &mut Frame, area: Rect, disk: &DiskStatus) {
         labeled("Write", format_rate_per_second(disk.write_mb_s, "MiB/s")),
     ];
     if let Some(error) = &disk.error {
-        lines.push(labeled("Error", error.clone()));
+        lines.push(error_line(error));
     }
     frame.render_widget(
         Paragraph::new(lines)
@@ -980,23 +996,47 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
     }
 
     let rows = requests.iter().rev().map(|request| {
+        let cell = |value: String, style: Style| Cell::new(Line::from(Span::styled(value, style)));
+        let cached = request
+            .cached_percent
+            .map(|value| format!("{value:.1}%"))
+            .unwrap_or_else(|| "n/a".into());
+        let cached_style = if request.cached_percent.is_some() {
+            colored_style(YELLOW)
+        } else {
+            muted_style()
+        };
+        let duration = request
+            .duration_s
+            .map(|value| format!("{value:.1}s"))
+            .unwrap_or_else(|| "n/a".into());
+        let duration_style = if request.duration_s.is_some() {
+            colored_style(CYAN)
+        } else {
+            muted_style()
+        };
+        let rate = request
+            .tok_per_sec
+            .map(|value| format!("{value:.1}"))
+            .unwrap_or_else(|| "n/a".into());
+        let rate_style = if request.tok_per_sec.is_some() {
+            emphasized_style(GREEN)
+        } else {
+            muted_style()
+        };
+        let output_style = if request.output_tokens.is_some() {
+            emphasized_style(GREEN)
+        } else {
+            muted_style()
+        };
         Row::new(vec![
-            request.timestamp.clone(),
-            request.id.clone(),
-            format_count(request.prompt_tokens),
-            request
-                .cached_percent
-                .map(|value| format!("{value:.1}%"))
-                .unwrap_or_else(|| "n/a".into()),
-            format_count(request.output_tokens),
-            request
-                .duration_s
-                .map(|value| format!("{value:.1}s"))
-                .unwrap_or_else(|| "n/a".into()),
-            request
-                .tok_per_sec
-                .map(|value| format!("{value:.1}"))
-                .unwrap_or_else(|| "n/a".into()),
+            cell(request.timestamp.clone(), muted_style()),
+            cell(request.id.clone(), emphasized_style(CYAN)),
+            cell(format_count(request.prompt_tokens), base_style()),
+            cell(cached, cached_style),
+            cell(format_count(request.output_tokens), output_style),
+            cell(duration, duration_style),
+            cell(rate, rate_style),
         ])
     });
     let table = Table::new(
@@ -1051,22 +1091,30 @@ fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
     } else {
         "localhost only".to_string()
     };
+    let lan_value = if lan_enabled {
+        "enabled".to_string()
+    } else {
+        "disabled (localhost only)".to_string()
+    };
+    let lan_style = if lan_enabled {
+        emphasized_style(GREEN)
+    } else {
+        muted_style()
+    };
     let lines = vec![
-        labeled("Local API", format!("http://127.0.0.1:{}/v1", info.port)),
-        labeled(
-            "LAN",
-            if lan_enabled {
-                "enabled".to_string()
-            } else {
-                "disabled (localhost only)".to_string()
-            },
+        labeled_with_style(
+            "Local API",
+            format!("http://127.0.0.1:{}/v1", info.port),
+            emphasized_style(CYAN),
         ),
+        labeled_with_style("LAN", lan_value, lan_style),
         labeled("LAN addresses", addresses),
-        labeled(
+        labeled_with_style(
             "API key",
             info.api_key
                 .clone()
                 .unwrap_or_else(|| "not set".to_string()),
+            colored_style(YELLOW),
         ),
     ];
     frame.render_widget(
@@ -1075,6 +1123,44 @@ fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
             .wrap(Wrap { trim: false }),
         inner,
     );
+}
+
+fn log_line_style(line: &str) -> Style {
+    let lowercase = line.to_ascii_lowercase();
+    if [
+        "error",
+        "failed",
+        "failure",
+        "fatal",
+        "panic",
+        "exception",
+        "traceback",
+    ]
+    .iter()
+    .any(|needle| lowercase.contains(needle))
+    {
+        emphasized_style(RED)
+    } else if lowercase.contains("warn") {
+        emphasized_style(YELLOW)
+    } else if lowercase.starts_with("serving ") {
+        emphasized_style(CYAN)
+    } else if lowercase.starts_with("loaded ") {
+        emphasized_style(GREEN)
+    } else if lowercase.contains("written")
+        || lowercase.contains("read ")
+        || lowercase.contains("looking at")
+    {
+        colored_style(GREEN)
+    } else {
+        base_style()
+    }
+}
+
+fn log_line(entry: &LogEntry) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(format!("{} ", entry.timestamp), muted_style()),
+        Span::styled(entry.line.clone(), log_line_style(&entry.line)),
+    ])
 }
 
 fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
@@ -1099,17 +1185,20 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
         ..inner
     };
     let visible = if lines.is_empty() {
-        vec![String::from("No Keyhole output yet")]
+        vec![Line::from(Span::styled(
+            "No Keyhole output yet",
+            muted_style(),
+        ))]
     } else {
         lines
             .iter()
             .skip(start)
             .take(page_size)
-            .map(|entry| format!("{} {}", entry.timestamp, entry.line))
+            .map(log_line)
             .collect()
     };
     frame.render_widget(
-        Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>())
+        Paragraph::new(visible)
             .style(base_style())
             .wrap(Wrap { trim: false }),
         text_area,
@@ -1148,6 +1237,22 @@ fn crash_text(error: Option<&str>) -> String {
             "No crash recorded.\n\nThe Crashes tab opens automatically when the engine fails.",
         ),
     }
+}
+
+fn crash_line(line: &str, has_error: bool) -> Line<'static> {
+    let style = if line == "Keyhole engine error" {
+        emphasized_style(RED)
+    } else if line == "No crash recorded."
+        || line.starts_with("Press r to restart")
+        || line.starts_with("The Crashes tab")
+    {
+        muted_style()
+    } else if has_error && !line.is_empty() {
+        colored_style(RED)
+    } else {
+        base_style()
+    };
+    Line::from(Span::styled(line.to_string(), style))
 }
 
 fn wrapped_lines(text: &str, width: u16) -> Vec<String> {
@@ -1201,12 +1306,9 @@ fn draw_crashes(frame: &mut Frame, area: Rect, error: Option<&str>, scroll: usiz
         .iter()
         .skip(start)
         .take(page_size)
-        .cloned()
+        .map(|line| crash_line(line, error.is_some()))
         .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>()).style(base_style()),
-        inner,
-    );
+    frame.render_widget(Paragraph::new(visible).style(base_style()), inner);
 }
 
 pub fn log_page_size(terminal_height: u16) -> usize {
@@ -1272,7 +1374,12 @@ fn render_gauge_colored(
     let label = format!("{label} ");
     let label_width = label.chars().count() as u16;
     let bar_width = area.width.saturating_sub(label_width.saturating_add(2));
-    let mut spans = vec![Span::styled(label, base_style())];
+    let label_style = if gauge_color == MUTED {
+        muted_style()
+    } else {
+        colored_style(gauge_color)
+    };
+    let mut spans = vec![Span::styled(label, label_style)];
     if bar_width > 0 {
         let exact = bar_width as f64 * ratio;
         let filled_width = (exact.floor() as u16).min(bar_width);
@@ -1320,6 +1427,18 @@ fn sparkline(values: &VecDeque<f64>, width: usize) -> String {
         .collect()
 }
 
+fn metric_line(title: &str, values: &VecDeque<f64>, unit: &str, color: Color) -> Line<'static> {
+    let style = if values.is_empty() {
+        muted_style()
+    } else {
+        emphasized_style(color)
+    };
+    Line::from(vec![
+        Span::styled(format!("{title}: "), muted_style()),
+        Span::styled(metric_stats(values, unit), style),
+    ])
+}
+
 fn metric_stats(values: &VecDeque<f64>, unit: &str) -> String {
     if values.is_empty() {
         return String::from("n/a");
@@ -1360,11 +1479,19 @@ fn memory_label(label: &str, used: Option<u64>, total: Option<u64>) -> String {
     }
 }
 
-fn labeled(label: &str, value: String) -> Line<'static> {
+fn labeled_with_style(label: &str, value: String, value_style: Style) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{label}: "), muted_style()),
-        Span::styled(value, base_style()),
+        Span::styled(value, value_style),
     ])
+}
+
+fn labeled(label: &str, value: String) -> Line<'static> {
+    labeled_with_style(label, value, base_style())
+}
+
+fn error_line(error: &str) -> Line<'static> {
+    labeled_with_style("Error", error.to_string(), emphasized_style(RED))
 }
 
 fn format_rate(value: Option<f64>) -> String {
@@ -1717,6 +1844,54 @@ mod tests {
     }
 
     #[test]
+    fn log_lines_use_semantic_styles() {
+        let entry = |line: &str| LogEntry {
+            timestamp: String::from("12:00:00"),
+            line: line.to_string(),
+        };
+        let error = log_line(&entry("ERROR: failed to load model"));
+        assert_eq!(error.spans[0].style, muted_style());
+        assert_eq!(error.spans[1].style, emphasized_style(RED));
+        assert_eq!(
+            log_line_style("warning: context is full"),
+            emphasized_style(YELLOW)
+        );
+        assert_eq!(
+            log_line_style("serving keyhole-model"),
+            emphasized_style(CYAN)
+        );
+        assert_eq!(
+            log_line_style("loaded keyhole-model"),
+            emphasized_style(GREEN)
+        );
+        assert_eq!(
+            log_line_style("now chatcmpl-1: written 80 in 2 s"),
+            colored_style(GREEN)
+        );
+        assert_eq!(log_line_style("ordinary output"), base_style());
+    }
+
+    #[test]
+    fn crash_lines_emphasize_errors_and_mute_instructions() {
+        assert_eq!(
+            crash_line("Keyhole engine error", true).spans[0].style,
+            emphasized_style(RED)
+        );
+        assert_eq!(
+            crash_line("engine failed", true).spans[0].style,
+            colored_style(RED)
+        );
+        assert_eq!(
+            crash_line("Press r to restart the engine.", true).spans[0].style,
+            muted_style()
+        );
+        assert_eq!(
+            crash_line("No crash recorded.", false).spans[0].style,
+            muted_style()
+        );
+    }
+
+    #[test]
     fn connection_tab_shows_api_and_lan_details() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -1822,6 +1997,52 @@ mod tests {
         assert!(rows.iter().any(|row| row.contains("chatcmpl-2")));
         assert!(rows.iter().any(|row| row.contains("20.0%")));
         assert!(rows.iter().any(|row| row.contains("40.0")));
+    }
+
+    #[test]
+    fn request_cells_use_semantic_styles() {
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let requests = vec![RequestRecord {
+            timestamp: String::from("12:34:56"),
+            id: String::from("chatcmpl-1"),
+            prompt_tokens: Some(100),
+            cached_percent: Some(20.0),
+            output_tokens: Some(80),
+            duration_s: Some(2.0),
+            tok_per_sec: Some(40.0),
+        }];
+        terminal
+            .draw(|frame| draw_requests(frame, Rect::new(0, 0, 100, 12), &requests))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        let row = buffer
+            .content
+            .chunks(width)
+            .find(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .contains("chatcmpl-1")
+            })
+            .unwrap();
+        let text: String = row.iter().map(|cell| cell.symbol()).collect();
+        let column = |needle: &str| {
+            let byte = text.find(needle).unwrap();
+            text[..byte].chars().count()
+        };
+        let assert_style = |needle: &str, expected: Style| {
+            let actual = row[column(needle)].style();
+            assert_eq!(actual.fg, expected.fg, "{needle}");
+            assert_eq!(actual.bg, expected.bg, "{needle}");
+            assert_eq!(actual.add_modifier, expected.add_modifier, "{needle}");
+        };
+        assert_style("12:34:56", muted_style());
+        assert_style("chatcmpl-1", emphasized_style(CYAN));
+        assert_style("20.0%", colored_style(YELLOW));
+        assert_style("40.0", emphasized_style(GREEN));
     }
 
     #[test]

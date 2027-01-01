@@ -368,10 +368,6 @@ pub struct Launch {
     pub warm_path: PathBuf,
 }
 
-pub fn planned_launch(model: &Model, options: &LaunchOptions) -> Launch {
-    planned_launch_with_hardware(model, options, None)
-}
-
 pub fn planned_launch_with_hardware(
     model: &Model,
     options: &LaunchOptions,
@@ -649,7 +645,7 @@ mod tests {
         let options = LaunchOptions::from_env(paths, &Config::default());
         let catalog = Catalog::bundled().unwrap();
         let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
-        let launch = planned_launch(model, &options);
+        let launch = planned_launch_with_hardware(model, &options, None);
         assert_eq!(launch.args.first(), Some(&"serve".to_string()));
         assert!(launch.args.contains(&"--ctx".to_string()));
         assert!(launch.args.contains(&"32768".to_string()));
@@ -706,7 +702,7 @@ mod tests {
         options.faster_reading = false;
         let catalog = Catalog::bundled().unwrap();
         let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
-        let launch = planned_launch(model, &options);
+        let launch = planned_launch_with_hardware(model, &options, None);
         assert_eq!(launch.env.get("KEYHOLE_READ16"), Some(&"0".to_string()));
     }
 
@@ -716,7 +712,7 @@ mod tests {
         options.park = "0".to_string();
         let catalog = Catalog::bundled().unwrap();
         let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
-        let launch = planned_launch(model, &options);
+        let launch = planned_launch_with_hardware(model, &options, None);
         assert_eq!(launch.env.get("KEYHOLE_PARK"), Some(&"0".to_string()));
     }
 
@@ -855,7 +851,7 @@ mod tests {
         options.api_key = Some("explicit-key-1234".to_string());
         let catalog = Catalog::bundled().unwrap();
         let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
-        let launch = planned_launch(model, &options);
+        let launch = planned_launch_with_hardware(model, &options, None);
 
         assert_eq!(
             launch.env.get("KEYHOLE_LAN_AT"),
