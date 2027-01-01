@@ -40,6 +40,16 @@ The model ids currently supported are the exact NemoChonk variants shown by `key
 prints engine logs to stderr instead of opening the TUI. `q` or Ctrl-C requests a stop through the
 engine's `KEYHOLE_STOP` file, with signal cleanup if the engine does not exit.
 
+Each run writes its combined stdout/stderr to `logs/engine-<timestamp>-<pid>-<sequence>.log` in the
+data directory. If the engine exits unexpectedly, keyhole-control also copies that log and writes a
+self-contained `crashes/crash-<timestamp>-<pid>-<sequence>/report.md` report (with `engine.log` beside
+it) containing the keyhole-control and Keyhole engine versions, model, context, command, exit status,
+and engine output. The TUI shows the report and archived-log paths in its error state and log;
+the diagnostic asks users to submit the report to
+https://github.com/iTroy0/Keyhole/issues/new?template=BLANK_ISSUE. Press `r` to restart the engine.
+Headless mode prints the same diagnostic after a failure. A requested stop or a clean exit does not
+create a crash report.
+
 The engine, model shards, and Nemo warm-up fixture must be present before `serve`. Use
 `keyhole-control pull MODEL` to download the model shards and optional head/vision assets recorded in
 `models.toml`. Downloads use the pinned Hugging Face repository and revision, resume partial `.part`
@@ -102,6 +112,8 @@ unset:
 ├── .downloads/          # resumable model/engine downloads
 ├── models.toml          # editable model metadata
 ├── config.toml          # defaults and persisted LAN key
+├── logs/                # combined stdout/stderr for each engine run
+├── crashes/             # per-crash folders with report.md and engine.log
 └── run/                 # per-process KEYHOLE_STOP files
 ```
 

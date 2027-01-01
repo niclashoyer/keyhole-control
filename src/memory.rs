@@ -5,7 +5,7 @@ use sysinfo::System;
 use std::{collections::HashMap, fs};
 
 pub fn read() -> Result<MemoryStatus, String> {
-    let mut system = System::new();
+    let mut system = System::new().map_err(|error| error.to_string())?;
     system.refresh_memory();
     let mut total = system.total_memory();
     let mut available = system.available_memory();

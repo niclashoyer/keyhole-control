@@ -1,6 +1,7 @@
 mod assets;
 mod catalog;
 mod cpu;
+mod crash;
 mod disk;
 mod fit;
 mod gpu;
@@ -43,6 +44,7 @@ use std::{
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_LOG_LINES: usize = 200;
+const CRASH_REPORT_URL: &str = "https://github.com/iTroy0/Keyhole/issues/new?template=BLANK_ISSUE";
 
 #[derive(Clone)]
 struct Config {
@@ -50,6 +52,7 @@ struct Config {
     context: u64,
     model: String,
     catalog: catalog::Catalog,
+    paths: keyhole_control::Paths,
     keyhole: LaunchConfig,
     connection: ui::ConnectionInfo,
     headless: bool,
@@ -161,12 +164,14 @@ fn parse_args() -> Result<Option<Config>> {
                 context: options.context,
                 model: model_name,
                 catalog: models,
+                paths: options.paths.clone(),
                 connection,
                 keyhole: LaunchConfig {
                     executable: launch.program,
                     args: launch.args,
                     env: launch.env,
                     stop_dir: launch.stop_dir,
+                    log_dir: options.paths.data.join("logs"),
                 },
                 headless,
             }))
@@ -209,7 +214,7 @@ fn usage() -> &'static str {
      Model pulls use models.toml; engine downloads use verified Keyhole GitHub releases.\n\
      Rig locking is not implemented yet.\n\
      \n\
-     Controls: 1-6 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
+     Controls: 1-6 select panes, Tab/Left/Right cycle tabs, r restarts after a crash, q or Ctrl-C quits."
 }
 
 fn print_usage() {
@@ -223,12 +228,12 @@ struct Collector {
 }
 
 impl Collector {
-    fn new() -> Self {
-        Self {
-            cpu_reader: cpu::CpuReader::new(),
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            cpu_reader: cpu::CpuReader::new()?,
             disk_reader: disk::DiskReader::new(),
             gpu_reader: gpu::GpuReader::new(),
-        }
+        })
     }
 
     fn collect(&mut self) -> Snapshot {
@@ -252,7 +257,7 @@ impl Collector {
 }
 
 fn run_tui(config: Config) -> Result<()> {
-    let (mut keyhole_process, output) =
+    let (mut keyhole_process, mut output) =
         keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
 
     let terminate = Arc::new(AtomicBool::new(false));
@@ -272,10 +277,20 @@ fn run_tui(config: Config) -> Result<()> {
         &config,
         &terminate,
         &mut keyhole_process,
-        output,
+        &mut output,
         &mut log_lines,
     );
     let _ = keyhole_process.shutdown();
+    output.finish();
+    for line in output.drain() {
+        if log_lines.len() >= MAX_LOG_LINES {
+            log_lines.remove(0);
+        }
+        log_lines.push(LogEntry {
+            timestamp: utc_timestamp_now(),
+            line,
+        });
+    }
     drop(keyhole_process);
 
     let cleanup_result: Result<()> = (|| {
@@ -296,23 +311,72 @@ fn run_tui(config: Config) -> Result<()> {
 }
 
 fn run_headless(config: &Config) -> Result<()> {
-    let (mut process, output) = keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
+    let (mut process, mut output) =
+        keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
     let terminate = Arc::new(AtomicBool::new(false));
     flag::register(SIGINT, Arc::clone(&terminate))?;
     flag::register(SIGTERM, Arc::clone(&terminate))?;
     eprintln!("Starting keyhole-engine for {}", config.model);
     while !terminate.load(Ordering::Relaxed) {
-        while let Ok(line) = output.logs.try_recv() {
+        for line in output.drain() {
             eprintln!("{line}");
         }
         if let Some(event) = process.poll() {
             print_process_event(&event);
+            output.finish();
+            for line in output.drain() {
+                eprintln!("{line}");
+            }
+            if process_failed(&event) {
+                eprintln!("{}", archive_crash(config, &output.log_file, &event));
+            }
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
     let _ = process.shutdown();
+    output.finish();
+    for line in output.drain() {
+        eprintln!("{line}");
+    }
     Ok(())
+}
+
+fn process_failed(event: &keyhole::ProcessEvent) -> bool {
+    match event {
+        keyhole::ProcessEvent::Exited { code, stopped, .. } => !stopped && code != &Some(0),
+        keyhole::ProcessEvent::Failed(_) => true,
+    }
+}
+
+fn archive_crash(
+    config: &Config,
+    source_log: &std::path::Path,
+    event: &keyhole::ProcessEvent,
+) -> String {
+    let engine_version =
+        assets::installed_engine_version(&config.paths, &config.keyhole.executable);
+    match crash::write_crash_report(
+        &config.paths.data.join("crashes"),
+        source_log,
+        &config.model,
+        config.context,
+        &config.keyhole.executable,
+        &config.keyhole.args,
+        engine_version.as_deref(),
+        event,
+    ) {
+        Ok(paths) => format!(
+            "Crash report: {}; archived log: {}; please submit the crash report to {}",
+            paths.report.display(),
+            paths.log.display(),
+            CRASH_REPORT_URL
+        ),
+        Err(error) => format!(
+            "Could not write crash report: {error}; raw log: {}",
+            source_log.display()
+        ),
+    }
 }
 
 fn print_process_event(event: &keyhole::ProcessEvent) {
@@ -350,7 +414,7 @@ fn event_loop(
     config: &Config,
     terminate: &Arc<AtomicBool>,
     process: &mut keyhole::KeyholeProcess,
-    output: keyhole::KeyholeOutput,
+    output: &mut keyhole::KeyholeOutput,
     log_lines: &mut Vec<LogEntry>,
 ) -> Result<()> {
     let poll_interval = config.poll_interval;
@@ -358,7 +422,17 @@ fn event_loop(
     let (sender, receiver) = mpsc::channel();
 
     thread::spawn(move || {
-        let mut collector = Collector::new();
+        let mut collector = match Collector::new() {
+            Ok(collector) => collector,
+            Err(error) => {
+                let cpu = model::CpuStatus::unavailable(error);
+                let _ = sender.send(Snapshot {
+                    cpu,
+                    ..Snapshot::default()
+                });
+                return;
+            }
+        };
         while !worker_terminate.load(Ordering::Relaxed) {
             let snapshot = collector.collect();
             if sender.send(snapshot).is_err() {
@@ -382,6 +456,8 @@ fn event_loop(
     let mut log_scroll = 0;
     let mut logo_tick = 0_u64;
     let mut last_logo_frame = Instant::now();
+    let mut process_active = true;
+    let mut restart_available = false;
 
     let mut click_regions = {
         let mut regions = Vec::new();
@@ -407,7 +483,7 @@ fn event_loop(
         let mut should_draw = false;
         let log_page_size = ui::log_page_size(terminal.size()?.height);
 
-        while let Ok(line) = output.logs.try_recv() {
+        for line in output.drain() {
             let entry = LogEntry {
                 timestamp: utc_timestamp_now(),
                 line,
@@ -436,41 +512,69 @@ fn event_loop(
             should_draw = true;
         }
 
-        if let Some(event) = process.poll() {
-            match event {
-                keyhole::ProcessEvent::Exited {
-                    code,
-                    signal,
-                    stopped,
-                } => {
-                    let failed = !stopped && code != Some(0);
-                    log_status.state = if failed {
-                        InferenceState::Error
-                    } else {
-                        InferenceState::Offline
-                    };
-                    log_status.detail = if stopped {
-                        "keyhole-engine stopped".to_string()
-                    } else if failed {
-                        format!("keyhole-engine exited: code={code:?}, signal={signal:?}")
-                    } else {
-                        "keyhole-engine exited".to_string()
-                    };
-                    log_status.error = if failed {
-                        Some(log_status.detail.clone())
-                    } else {
-                        None
-                    };
+        if process_active {
+            if let Some(event) = process.poll() {
+                process_active = false;
+                let failed = process_failed(&event);
+                match &event {
+                    keyhole::ProcessEvent::Exited {
+                        code,
+                        signal,
+                        stopped,
+                    } => {
+                        log_status.state = if failed {
+                            InferenceState::Error
+                        } else {
+                            InferenceState::Offline
+                        };
+                        log_status.detail = if *stopped {
+                            "keyhole-engine stopped".to_string()
+                        } else if failed {
+                            format!("keyhole-engine exited: code={code:?}, signal={signal:?}")
+                        } else {
+                            "keyhole-engine exited".to_string()
+                        };
+                        log_status.error = if failed {
+                            Some(log_status.detail.clone())
+                        } else {
+                            None
+                        };
+                    }
+                    keyhole::ProcessEvent::Failed(error) => {
+                        log_status.state = InferenceState::Error;
+                        log_status.detail = error.clone();
+                        log_status.error = Some(error.clone());
+                    }
                 }
-                keyhole::ProcessEvent::Failed(error) => {
-                    log_status.state = InferenceState::Error;
-                    log_status.detail = error.clone();
-                    log_status.error = Some(error);
+                output.finish();
+                for line in output.drain() {
+                    if log_lines.len() >= MAX_LOG_LINES {
+                        log_lines.remove(0);
+                    }
+                    log_lines.push(LogEntry {
+                        timestamp: utc_timestamp_now(),
+                        line,
+                    });
+                }
+                if failed {
+                    restart_available = true;
+                    let diagnostic = archive_crash(config, &output.log_file, &event);
+                    log_status.error = Some(format!("{}; {diagnostic}", log_status.detail));
+                    if log_lines.len() >= MAX_LOG_LINES {
+                        log_lines.remove(0);
+                    }
+                    log_lines.push(LogEntry {
+                        timestamp: utc_timestamp_now(),
+                        line: diagnostic,
+                    });
+                }
+                snapshot.inference = log_status.clone();
+                history.update(&snapshot);
+                should_draw = true;
+                if !failed {
+                    break;
                 }
             }
-            snapshot.inference = log_status.clone();
-            history.update(&snapshot);
-            break;
         }
 
         let animation_interval = match snapshot.inference.state {
@@ -495,6 +599,37 @@ fn event_loop(
             match event::read()? {
                 Event::Key(key) => {
                     match key.code {
+                        KeyCode::Char('r') if restart_available && !process_active => {
+                            let _ = process.shutdown();
+                            match keyhole::spawn(&config.keyhole) {
+                                Ok((new_process, new_output)) => {
+                                    *process = new_process;
+                                    *output = new_output;
+                                    process_active = true;
+                                    restart_available = false;
+                                    log_parser = LogParser::new()
+                                        .with_context(config.context)
+                                        .with_model(config.model.clone())
+                                        .with_catalog(&config.catalog);
+                                    log_status = log_parser.status();
+                                    log_status.detail =
+                                        format!("Restarting keyhole-engine for {}", config.model);
+                                    history = History::default();
+                                }
+                                Err(error) => {
+                                    log_status.state = InferenceState::Error;
+                                    log_status.detail =
+                                        format!("Could not restart keyhole-engine: {error}");
+                                    log_status.error = Some(format!(
+                                        "{}; raw log: {}",
+                                        log_status.detail,
+                                        output.log_file.display()
+                                    ));
+                                }
+                            }
+                            snapshot.inference = log_status.clone();
+                            history.update(&snapshot);
+                        }
                         KeyCode::Char('q') => break,
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break

@@ -11,15 +11,15 @@ pub struct CpuReader {
 }
 
 impl CpuReader {
-    pub fn new() -> Self {
-        let mut system = System::new();
+    pub fn new() -> Result<Self, String> {
+        let mut system = System::new().map_err(|error| error.to_string())?;
         system.refresh_cpu_all();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-        Self {
+        Ok(Self {
             system,
             #[cfg(target_os = "linux")]
             rapl: RaplReader::default(),
-        }
+        })
     }
 
     pub fn read(&mut self) -> Result<CpuStatus, String> {
@@ -39,7 +39,7 @@ impl CpuReader {
                 .to_string();
             let usages = cpus
                 .iter()
-                .map(|cpu| f64::from(cpu.cpu_usage()))
+                .map(|cpu| f64::from(cpu.usage()))
                 .collect::<Vec<_>>();
             let min = usages.iter().copied().fold(f64::INFINITY, f64::min);
             let max = usages.iter().copied().fold(f64::NEG_INFINITY, f64::max);

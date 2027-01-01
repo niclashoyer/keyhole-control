@@ -1,5 +1,5 @@
 use crate::catalog::{Catalog, Model};
-use getrandom::getrandom;
+use getrandom::fill;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -66,6 +66,10 @@ impl Paths {
             fs::create_dir_all(directory)
                 .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
         }
+        for directory in [self.data.join("logs"), self.data.join("crashes")] {
+            fs::create_dir_all(&directory)
+                .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+        }
         Ok(())
     }
 }
@@ -103,7 +107,7 @@ pub fn parse_context(value: &str) -> Result<u64, String> {
 fn generate_api_key() -> Result<String, String> {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = [0_u8; 24];
-    getrandom(&mut bytes).map_err(|error| format!("could not generate LAN API key: {error}"))?;
+    fill(&mut bytes).map_err(|error| format!("could not generate LAN API key: {error}"))?;
     let mut key = String::with_capacity(32);
     for chunk in bytes.chunks_exact(3) {
         let value = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);

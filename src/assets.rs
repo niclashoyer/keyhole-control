@@ -244,10 +244,20 @@ fn read_installed_metadata(paths: &Paths) -> Result<Option<EngineMetadata>> {
     Ok(Some(metadata))
 }
 
+pub fn installed_engine_version(paths: &Paths, executable: &Path) -> Option<String> {
+    let metadata = read_installed_metadata(paths).ok().flatten()?;
+    let installed_executable = paths.data.join("bin").join(&metadata.executable);
+    if executable != installed_executable {
+        return None;
+    }
+    Some(metadata.version)
+}
+
 fn github_releases() -> Result<Vec<GithubRelease>> {
     let response = http_get(GITHUB_API)?;
     let mut text = String::new();
     response
+        .into_body()
         .into_reader()
         .take(4 * 1024 * 1024)
         .read_to_string(&mut text)
@@ -358,6 +368,7 @@ fn fetch_signature(release: &GithubRelease, archive_name: &str) -> Result<String
     let response = http_get(&asset.browser_download_url)?;
     let mut bytes = Vec::new();
     response
+        .into_body()
         .into_reader()
         .take(4097)
         .read_to_end(&mut bytes)
@@ -635,15 +646,15 @@ fn download_file(asset: &FetchAsset) -> Result<()> {
     let agent = http_agent();
     let mut request = agent
         .get(&asset.url)
-        .set("User-Agent", "keyhole-control")
-        .set("Accept", "application/octet-stream");
+        .header("User-Agent", "keyhole-control")
+        .header("Accept", "application/octet-stream");
     if resume > 0 {
-        request = request.set("Range", &format!("bytes={resume}-"));
+        request = request.header("Range", &format!("bytes={resume}-"));
     }
     let response = request
         .call()
         .with_context(|| format!("failed to download {}", asset.url))?;
-    let append = resume > 0 && response.status() == 206;
+    let append = resume > 0 && response.status().as_u16() == 206;
     if resume > 0 && !append {
         println!(
             "Server did not honor the resume range for {}; restarting",
@@ -651,12 +662,17 @@ fn download_file(asset: &FetchAsset) -> Result<()> {
         );
     }
     if append {
-        let content_range = response.header("Content-Range").ok_or_else(|| {
-            anyhow!(
-                "resumed response for {} did not include Content-Range",
-                asset.label
-            )
-        })?;
+        let content_range = response
+            .headers()
+            .get("Content-Range")
+            .ok_or_else(|| {
+                anyhow!(
+                    "resumed response for {} did not include Content-Range",
+                    asset.label
+                )
+            })?
+            .to_str()
+            .map_err(|error| anyhow!("invalid Content-Range header: {error}"))?;
         if !content_range.starts_with(&format!("bytes {resume}-")) {
             bail!(
                 "server returned an unexpected Content-Range for {}",
@@ -677,7 +693,10 @@ fn download_file(asset: &FetchAsset) -> Result<()> {
         .open(&part)
         .with_context(|| format!("failed to open {}", part.display()))?;
     let copied = io::copy(
-        &mut response.into_reader().take(remaining.saturating_add(1)),
+        &mut response
+            .into_body()
+            .into_reader()
+            .take(remaining.saturating_add(1)),
         &mut file,
     )
     .with_context(|| format!("failed while downloading {}", asset.label))?;
@@ -756,17 +775,18 @@ fn hex_digest(bytes: &[u8]) -> String {
 }
 
 fn http_agent() -> Agent {
-    ureq::AgentBuilder::new()
-        .user_agent("keyhole-control")
-        .try_proxy_from_env(true)
-        .build()
+    Agent::new_with_config(
+        ureq::config::Config::builder()
+            .user_agent("keyhole-control")
+            .build(),
+    )
 }
 
-fn http_get(url: &str) -> Result<ureq::Response> {
+fn http_get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
     let agent = http_agent();
-    let mut request = agent.get(url).set("User-Agent", "keyhole-control");
+    let mut request = agent.get(url).header("User-Agent", "keyhole-control");
     if url.starts_with("https://api.github.com/") {
-        request = request.set("Accept", "application/vnd.github+json");
+        request = request.header("Accept", "application/vnd.github+json");
     }
     request
         .call()
@@ -858,5 +878,31 @@ mod tests {
     fn rejects_invalid_signature_data() {
         assert!(decode_verifying_key("not base64").is_err());
         assert!(verify_release_signature("0.1.35", "archive", "sha", "not base64").is_err());
+    }
+
+    #[test]
+    fn installed_version_does_not_describe_an_override() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().to_path_buf();
+        let paths = Paths {
+            catalog: data.join("models.toml"),
+            config: data.join("config.toml"),
+            models: data.join("models"),
+            engine: data.join("bin/keyhole-engine"),
+            warm: data.join("fixtures/nemo-warm-1200.bin"),
+            run: data.join("run"),
+            data: data.clone(),
+        };
+        fs::write(
+            data.join("engine.toml"),
+            "version = \"0.1.35\"\nexecutable = \"keyhole-engine\"\narchive_sha256 = \"abc\"\nrelease_url = \"https://example.invalid/release\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            installed_engine_version(&paths, &paths.engine),
+            Some("0.1.35".to_string())
+        );
+        assert_eq!(installed_engine_version(&paths, Path::new("/bin/sh")), None);
     }
 }

@@ -124,7 +124,7 @@ pub fn draw(
         .borders(Borders::ALL)
         .style(base_style())
         .border_style(border_style())
-        .title("Keyhole Dashboard");
+        .title("Keyhole Control");
     let inner = outer.inner(area);
     frame.render_widget(outer, area);
 
@@ -152,7 +152,12 @@ pub fn draw(
     } else {
         ""
     };
-    let footer = format!("1-6/click panes  Tab/Left/Right tabs  q quit{scroll_hint}");
+    let restart_hint = if snapshot.inference.state == InferenceState::Error {
+        "  r restart"
+    } else {
+        ""
+    };
+    let footer = format!("1-6/click panes  Tab/Left/Right tabs  q quit{scroll_hint}{restart_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
     regions
 }

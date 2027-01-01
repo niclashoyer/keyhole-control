@@ -9,22 +9,22 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-base64 = "0.22"
+base64 = "0.23"
 chrono = "0.4"
 ed25519-dalek = { version = "3", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 libc = "0.2"
-crossterm = "0.28"
-getrandom = "0.2"
-ratatui = "0.29"
+crossterm = "0.29"
+getrandom = "0.4"
+ratatui = "0.30"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-signal-hook = "0.3"
+signal-hook = "0.4"
 tar = "0.4"
 tempfile = "3"
 toml = "1.2"
-ureq = { version = "2.12", default-features = false, features = ["tls", "proxy-from-env"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
-sysinfo = "0.32"
+sysinfo = "0.40"

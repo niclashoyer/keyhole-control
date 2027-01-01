@@ -1,16 +1,19 @@
+use chrono::Utc;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, Receiver, Sender},
-    thread,
+    sync::{Arc, Mutex},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 static NEXT_STOP_FILE: AtomicU64 = AtomicU64::new(0);
+static NEXT_LOG_FILE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 const SIGTERM: i32 = libc::SIGTERM;
@@ -27,6 +30,7 @@ pub struct LaunchConfig {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub stop_dir: PathBuf,
+    pub log_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +54,54 @@ pub struct KeyholeProcess {
 
 pub struct KeyholeOutput {
     pub logs: Receiver<String>,
+    pub log_file: PathBuf,
+    workers: Vec<JoinHandle<()>>,
+    finished: bool,
+}
+
+impl KeyholeOutput {
+    /// Waits for both output readers to reach EOF after the engine has exited.
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.finished = true;
+    }
+
+    /// Takes lines that arrived after the last event-loop drain.
+    pub fn drain(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Ok(line) = self.logs.try_recv() {
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+fn create_log_file(directory: &Path) -> Result<(PathBuf, fs::File), String> {
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create log directory: {error}"))?;
+    let sequence = NEXT_LOG_FILE.fetch_add(1, Ordering::Relaxed);
+    let path = directory.join(format!(
+        "engine-{}-{}-{sequence}.log",
+        Utc::now().format("%Y%m%d-%H%M%S"),
+        std::process::id()
+    ));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("Could not create engine log {}: {error}", path.display()))?;
+    Ok((path, file))
 }
 
 pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), String> {
     fs::create_dir_all(&config.stop_dir)
         .map_err(|error| format!("Could not create stop directory: {error}"))?;
+    let (log_file, log_writer) = create_log_file(&config.log_dir)?;
     let sequence = NEXT_STOP_FILE.fetch_add(1, Ordering::Relaxed);
     let stop_file = config.stop_dir.join(format!(
         "keyhole-control-{}-{sequence}.stop",
@@ -95,8 +142,9 @@ pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), S
     };
 
     let (log_sender, log_receiver) = mpsc::channel();
-    forward_output(stdout, log_sender.clone());
-    forward_output(stderr, log_sender);
+    let log_writer = Arc::new(Mutex::new(log_writer));
+    let stdout_worker = forward_output(stdout, log_sender.clone(), Arc::clone(&log_writer));
+    let stderr_worker = forward_output(stderr, log_sender, log_writer);
     Ok((
         KeyholeProcess {
             child,
@@ -106,11 +154,20 @@ pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), S
             term_sent: false,
             kill_deadline: None,
         },
-        KeyholeOutput { logs: log_receiver },
+        KeyholeOutput {
+            logs: log_receiver,
+            log_file,
+            workers: vec![stdout_worker, stderr_worker],
+            finished: false,
+        },
     ))
 }
 
-fn forward_output<R>(output: R, sender: Sender<String>)
+fn forward_output<R>(
+    output: R,
+    sender: Sender<String>,
+    writer: Arc<Mutex<fs::File>>,
+) -> JoinHandle<()>
 where
     R: Read + Send + 'static,
 {
@@ -124,13 +181,18 @@ where
                     while line.ends_with('\n') || line.ends_with('\r') {
                         line.pop();
                     }
+                    if let Ok(mut file) = writer.lock() {
+                        let _ = file.write_all(line.as_bytes());
+                        let _ = file.write_all(b"\n");
+                        let _ = file.flush();
+                    }
                     if sender.send(line).is_err() {
                         break;
                     }
                 }
             }
         }
-    });
+    })
 }
 
 impl KeyholeProcess {
