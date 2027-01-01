@@ -44,8 +44,10 @@ Each run writes its combined stdout/stderr to `logs/engine-<timestamp>-<pid>-<se
 data directory. If the engine exits unexpectedly, keyhole-control also copies that log and writes a
 self-contained `crashes/crash-<timestamp>-<pid>-<sequence>/report.md` report (with `engine.log` beside
 it) containing the keyhole-control and Keyhole engine versions, model, context, command, exit status,
-and engine output. The TUI shows the report and archived-log paths in its error state and log;
-the diagnostic asks users to submit the report to
+and engine output. Home paths, API keys/tokens/secrets, and sensitive environment assignments are
+redacted from the report; the archived `engine.log` remains unchanged for local debugging. The TUI
+automatically opens the **Crashes** tab on failure and shows the full report, report path, and archived-log
+path in its error state and log. The diagnostic asks users to submit the report to
 https://github.com/iTroy0/Keyhole/issues/new?template=BLANK_ISSUE. Press `r` to restart the engine.
 Headless mode prints the same diagnostic after a failure. A requested stop or a clean exit does not
 create a crash report.
@@ -76,7 +78,8 @@ used when LAN is enabled; `0.0.0.0` and `::` are rejected. With no filter, all l
 allowed. `KEYHOLE_LAN_AT` and `KEYHOLE_LAN_KEY` are also honored; an environment key enables LAN,
 while a filter or stored key alone does not.
 
-The Connection tab (key `6`) shows the local API URL, LAN state and addresses, and API key.
+The Crashes tab (key `6`) shows the latest error diagnostics. The Connection tab (key `7`) shows the
+local API URL, LAN state and addresses, and API key.
 Local API access does not require authentication; LAN clients use `Authorization: Bearer KEY` or
 `x-api-key: KEY`. LAN access is not encrypted; use it only on a trusted network.
 

@@ -51,16 +51,18 @@ pub enum Tab {
     Hardware,
     Requests,
     Log,
+    Crashes,
     Connection,
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 7] = [
         Tab::Overview,
         Tab::Trends,
         Tab::Hardware,
         Tab::Requests,
         Tab::Log,
+        Tab::Crashes,
         Tab::Connection,
     ];
 
@@ -146,10 +148,16 @@ pub fn draw(
         Tab::Trends => draw_trends(frame, rows[1], history),
         Tab::Hardware => draw_hardware(frame, rows[1], snapshot),
         Tab::Log => draw_log(frame, rows[1], data.log_lines, data.log_scroll),
+        Tab::Crashes => draw_crashes(
+            frame,
+            rows[1],
+            snapshot.inference.error.as_deref(),
+            data.log_scroll,
+        ),
         Tab::Requests => draw_requests(frame, rows[1], data.requests),
         Tab::Connection => draw_connection(frame, rows[1], data.connection),
     }
-    let scroll_hint = if selected_tab == Tab::Log {
+    let scroll_hint = if matches!(selected_tab, Tab::Log | Tab::Crashes) {
         "  Up/Down scroll"
     } else {
         ""
@@ -159,7 +167,7 @@ pub fn draw(
     } else {
         ""
     };
-    let footer = format!("1-6/click panes  Tab/Left/Right tabs  q quit{scroll_hint}{restart_hint}");
+    let footer = format!("1-7/click panes  Tab/Left/Right tabs  q quit{scroll_hint}{restart_hint}");
     frame.render_widget(Paragraph::new(footer).style(muted_style()), rows[2]);
     regions
 }
@@ -184,6 +192,7 @@ fn draw_tab_bar(frame: &mut Frame, area: Rect, selected: Tab) -> Vec<(Rect, Tab)
         "Hardware",
         "Requests",
         "Log",
+        "Crashes",
         "Connection",
     ];
     let mut spans = Vec::new();
@@ -1130,6 +1139,76 @@ fn draw_log(frame: &mut Frame, area: Rect, lines: &[LogEntry], scroll: usize) {
     }
 }
 
+fn crash_text(error: Option<&str>) -> String {
+    match error {
+        Some(error) => format!(
+            "Keyhole engine error\n\n{error}\n\nPress r to restart the engine. Raw output is available in the Log tab."
+        ),
+        None => String::from(
+            "No crash recorded.\n\nThe Crashes tab opens automatically when the engine fails.",
+        ),
+    }
+}
+
+fn wrapped_lines(text: &str, width: u16) -> Vec<String> {
+    let width = usize::from(width.max(1));
+    let mut wrapped = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            wrapped.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut column = 0;
+        for character in line.chars() {
+            if column == width {
+                wrapped.push(current);
+                current = String::new();
+                column = 0;
+            }
+            current.push(character);
+            column += 1;
+        }
+        wrapped.push(current);
+    }
+    wrapped
+}
+
+pub fn crash_line_count(error: Option<&str>, terminal_width: u16) -> usize {
+    let width = terminal_width.min(MAX_DASHBOARD_WIDTH).saturating_sub(4);
+    wrapped_lines(&crash_text(error), width).len()
+}
+
+fn draw_crashes(frame: &mut Frame, area: Rect, error: Option<&str>, scroll: usize) {
+    let block = Block::default()
+        .title("Crashes")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let lines = wrapped_lines(&crash_text(error), inner.width);
+    let line_count = lines.len();
+    let page_size = inner.height as usize;
+    let scroll = clamp_log_scroll(scroll, line_count, page_size);
+    let start = line_count.saturating_sub(page_size.saturating_add(scroll));
+    let visible = lines
+        .iter()
+        .skip(start)
+        .take(page_size)
+        .cloned()
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        Paragraph::new(visible.into_iter().map(Line::from).collect::<Vec<_>>()).style(base_style()),
+        inner,
+    );
+}
+
 pub fn log_page_size(terminal_height: u16) -> usize {
     terminal_height
         .min(MAX_DASHBOARD_HEIGHT)
@@ -1682,9 +1761,10 @@ mod tests {
         assert_eq!(Tab::from_digit('3'), Some(Tab::Hardware));
         assert_eq!(Tab::from_digit('4'), Some(Tab::Requests));
         assert_eq!(Tab::from_digit('5'), Some(Tab::Log));
-        assert_eq!(Tab::from_digit('6'), Some(Tab::Connection));
+        assert_eq!(Tab::from_digit('6'), Some(Tab::Crashes));
+        assert_eq!(Tab::from_digit('7'), Some(Tab::Connection));
         assert_eq!(Tab::from_digit('0'), None);
-        assert_eq!(Tab::from_digit('7'), None);
+        assert_eq!(Tab::from_digit('8'), None);
     }
 
     #[test]
@@ -2121,6 +2201,52 @@ mod tests {
         let y = buffer.area.height - 2;
         let cell = &buffer.content[(y * buffer.area.width + x) as usize];
         assert_eq!(cell.symbol(), "█");
+    }
+
+    #[test]
+    fn crashes_tab_renders_and_scrolls_error_details() {
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let error = (0..10)
+            .map(|index| format!("line-{index:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let snapshot = Snapshot {
+            inference: InferenceStatus {
+                error: Some(error.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &snapshot,
+                    &History::default(),
+                    TabData {
+                        log_lines: &[],
+                        requests: &[],
+                        connection: &ConnectionInfo::default(),
+                        log_scroll: 4,
+                        logo_tick: 0,
+                    },
+                    Tab::Crashes,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| cells.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert!(rows.iter().any(|row| row.contains("line-02")));
+        assert!(rows.iter().any(|row| row.contains("line-07")));
+        assert!(!rows.iter().any(|row| row.contains("line-00")));
+        assert!(!rows.iter().any(|row| row.contains("line-09")));
+        assert_eq!(crash_line_count(Some(&error), 100), 14);
     }
 
     #[test]

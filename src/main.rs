@@ -214,7 +214,7 @@ fn usage() -> &'static str {
      Model pulls use models.toml; engine downloads use verified Keyhole GitHub releases.\n\
      Rig locking is not implemented yet.\n\
      \n\
-     Controls: 1-6 select panes, Tab/Left/Right cycle tabs, r restarts after a crash, q or Ctrl-C quits."
+     Controls: 1-7 select panes, Tab/Left/Right cycle tabs, r restarts after a crash, q or Ctrl-C quits."
 }
 
 fn print_usage() {
@@ -342,6 +342,21 @@ fn run_headless(config: &Config) -> Result<()> {
     Ok(())
 }
 
+fn scrollable_line_count(
+    selected_tab: ui::Tab,
+    snapshot: &Snapshot,
+    log_lines: &[LogEntry],
+    terminal_width: u16,
+) -> usize {
+    match selected_tab {
+        ui::Tab::Log => log_lines.len(),
+        ui::Tab::Crashes => {
+            ui::crash_line_count(snapshot.inference.error.as_deref(), terminal_width)
+        }
+        _ => 0,
+    }
+}
+
 fn process_failed(event: &keyhole::ProcessEvent) -> bool {
     match event {
         keyhole::ProcessEvent::Exited { code, stopped, .. } => !stopped && code != &Some(0),
@@ -363,6 +378,7 @@ fn archive_crash(
         config.context,
         &config.keyhole.executable,
         &config.keyhole.args,
+        &config.keyhole.env,
         engine_version.as_deref(),
         event,
     ) {
@@ -481,7 +497,8 @@ fn event_loop(
 
     while !terminate.load(Ordering::Relaxed) {
         let mut should_draw = false;
-        let log_page_size = ui::log_page_size(terminal.size()?.height);
+        let terminal_size = terminal.size()?;
+        let log_page_size = ui::log_page_size(terminal_size.height);
 
         for line in output.drain() {
             let entry = LogEntry {
@@ -493,10 +510,12 @@ fn event_loop(
                 log_lines.remove(0);
             }
             log_lines.push(entry);
-            if log_scroll > 0 {
-                log_scroll = log_scroll.saturating_add(1);
+            if selected_tab == ui::Tab::Log {
+                if log_scroll > 0 {
+                    log_scroll = log_scroll.saturating_add(1);
+                }
+                log_scroll = ui::clamp_log_scroll(log_scroll, log_lines.len(), log_page_size);
             }
-            log_scroll = ui::clamp_log_scroll(log_scroll, log_lines.len(), log_page_size);
             if let Some(status) = parsed_status {
                 log_status = status.clone();
                 snapshot.inference = status;
@@ -558,6 +577,8 @@ fn event_loop(
                 }
                 if failed {
                     restart_available = true;
+                    selected_tab = ui::Tab::Crashes;
+                    log_scroll = 0;
                     let diagnostic = archive_crash(config, &output.log_file, &event);
                     log_status.error = Some(format!("{}; {diagnostic}", log_status.detail));
                     if log_lines.len() >= MAX_LOG_LINES {
@@ -615,6 +636,8 @@ fn event_loop(
                                     log_status.detail =
                                         format!("Restarting keyhole-engine for {}", config.model);
                                     history = History::default();
+                                    selected_tab = ui::Tab::Overview;
+                                    log_scroll = 0;
                                 }
                                 Err(error) => {
                                     log_status.state = InferenceState::Error;
@@ -634,38 +657,73 @@ fn event_loop(
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             break
                         }
-                        KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
-                        KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
-                        KeyCode::Up if selected_tab == ui::Tab::Log => {
+                        KeyCode::Tab | KeyCode::Right => {
+                            selected_tab = selected_tab.next();
+                            log_scroll = 0;
+                        }
+                        KeyCode::BackTab | KeyCode::Left => {
+                            selected_tab = selected_tab.previous();
+                            log_scroll = 0;
+                        }
+                        KeyCode::Up if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) => {
                             log_scroll = ui::clamp_log_scroll(
                                 log_scroll.saturating_add(1),
-                                log_lines.len(),
+                                scrollable_line_count(
+                                    selected_tab,
+                                    &snapshot,
+                                    log_lines,
+                                    terminal_size.width,
+                                ),
                                 log_page_size,
                             );
                         }
-                        KeyCode::Down if selected_tab == ui::Tab::Log => {
+                        KeyCode::Down
+                            if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) =>
+                        {
                             log_scroll = ui::clamp_log_scroll(
                                 log_scroll.saturating_sub(1),
-                                log_lines.len(),
+                                scrollable_line_count(
+                                    selected_tab,
+                                    &snapshot,
+                                    log_lines,
+                                    terminal_size.width,
+                                ),
                                 log_page_size,
                             );
                         }
-                        KeyCode::PageUp if selected_tab == ui::Tab::Log => {
+                        KeyCode::PageUp
+                            if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) =>
+                        {
                             log_scroll = ui::clamp_log_scroll(
                                 log_scroll.saturating_add(log_page_size),
-                                log_lines.len(),
+                                scrollable_line_count(
+                                    selected_tab,
+                                    &snapshot,
+                                    log_lines,
+                                    terminal_size.width,
+                                ),
                                 log_page_size,
                             );
                         }
-                        KeyCode::PageDown if selected_tab == ui::Tab::Log => {
+                        KeyCode::PageDown
+                            if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) =>
+                        {
                             log_scroll = ui::clamp_log_scroll(
                                 log_scroll.saturating_sub(log_page_size),
-                                log_lines.len(),
+                                scrollable_line_count(
+                                    selected_tab,
+                                    &snapshot,
+                                    log_lines,
+                                    terminal_size.width,
+                                ),
                                 log_page_size,
                             );
                         }
                         KeyCode::Char(digit @ '1'..='9') => {
                             if let Some(tab) = ui::Tab::from_digit(digit) {
+                                if tab != selected_tab {
+                                    log_scroll = 0;
+                                }
                                 selected_tab = tab;
                             }
                         }
@@ -676,22 +734,39 @@ fn event_loop(
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         if let Some(tab) = ui::tab_at(&click_regions, mouse.column, mouse.row) {
+                            if tab != selected_tab {
+                                log_scroll = 0;
+                            }
                             selected_tab = tab;
                             should_draw = true;
                         }
                     }
-                    MouseEventKind::ScrollUp if selected_tab == ui::Tab::Log => {
+                    MouseEventKind::ScrollUp
+                        if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) =>
+                    {
                         log_scroll = ui::clamp_log_scroll(
                             log_scroll.saturating_add(1),
-                            log_lines.len(),
+                            scrollable_line_count(
+                                selected_tab,
+                                &snapshot,
+                                log_lines,
+                                terminal_size.width,
+                            ),
                             log_page_size,
                         );
                         should_draw = true;
                     }
-                    MouseEventKind::ScrollDown if selected_tab == ui::Tab::Log => {
+                    MouseEventKind::ScrollDown
+                        if matches!(selected_tab, ui::Tab::Log | ui::Tab::Crashes) =>
+                    {
                         log_scroll = ui::clamp_log_scroll(
                             log_scroll.saturating_sub(1),
-                            log_lines.len(),
+                            scrollable_line_count(
+                                selected_tab,
+                                &snapshot,
+                                log_lines,
+                                terminal_size.width,
+                            ),
                             log_page_size,
                         );
                         should_draw = true;
