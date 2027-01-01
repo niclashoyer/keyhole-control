@@ -1,9 +1,11 @@
+mod catalog;
 mod cpu;
 mod disk;
 mod gpu;
 mod history;
 mod inference;
 mod keyhole;
+mod keypin;
 mod memory;
 mod model;
 mod ui;
@@ -43,109 +45,115 @@ const MAX_LOG_LINES: usize = 200;
 #[derive(Clone)]
 struct Config {
     poll_interval: Duration,
-    context: Option<u64>,
+    context: u64,
+    model: String,
+    catalog: catalog::Catalog,
     keyhole: LaunchConfig,
+    headless: bool,
 }
 
 fn main() -> Result<()> {
     let Some(config) = parse_args()? else {
         return Ok(());
     };
-    run_tui(config)
+    if config.headless {
+        run_headless(&config)
+    } else {
+        run_tui(config)
+    }
 }
 
 fn parse_args() -> Result<Option<Config>> {
-    let mut poll_interval = DEFAULT_POLL_INTERVAL;
-    let mut context = None;
-    let mut keyhole_executable = None;
-    let mut keyhole_args = Vec::new();
-    let mut args = env::args().skip(1);
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--keyhole" => {
-                keyhole_executable = Some(
-                    args.next()
-                        .ok_or_else(|| anyhow!("--keyhole requires an executable"))?,
-                );
-            }
-            "--poll-interval" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| anyhow!("--poll-interval requires seconds"))?;
-                let seconds = value
-                    .parse::<f64>()
-                    .map_err(|_| anyhow!("Invalid poll interval: {value}"))?;
-                if seconds <= 0.0 || !seconds.is_finite() {
-                    bail!("Poll interval must be a positive number");
-                }
-                poll_interval = Duration::from_secs_f64(seconds).max(MIN_POLL_INTERVAL);
-            }
-            "--context" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| anyhow!("--context requires a context size"))?;
-                context = Some(parse_context(&value)?);
-            }
-            "--" => {
-                if keyhole_executable.is_none() {
-                    bail!("--keyhole EXECUTABLE is required before --");
-                }
-                keyhole_args.extend(args);
-                break;
-            }
-            "-h" | "--help" => {
-                print_usage();
-                return Ok(None);
-            }
-            _ => bail!("Unknown argument: {arg}\n\n{}", usage()),
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        print_usage();
+        return Ok(None);
+    }
+    match args[0].as_str() {
+        "-h" | "--help" => {
+            print_usage();
+            Ok(None)
         }
+        "list" => {
+            if args.len() != 1 {
+                bail!("list takes no arguments");
+            }
+            let paths = keypin::Paths::resolve().map_err(|error| anyhow!(error))?;
+            let models = catalog::Catalog::load(&paths.catalog).map_err(|error| anyhow!(error))?;
+            keypin::print_list(&models);
+            Ok(None)
+        }
+        "serve" => {
+            let mut poll_interval = DEFAULT_POLL_INTERVAL;
+            let mut headless = false;
+            let mut launch_args = Vec::new();
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--headless" => headless = true,
+                    "--poll-interval" => {
+                        index += 1;
+                        let value = args
+                            .get(index)
+                            .ok_or_else(|| anyhow!("--poll-interval requires seconds"))?;
+                        let seconds = value
+                            .parse::<f64>()
+                            .map_err(|_| anyhow!("Invalid poll interval: {value}"))?;
+                        if seconds <= 0.0 || !seconds.is_finite() {
+                            bail!("Poll interval must be a positive number");
+                        }
+                        poll_interval = Duration::from_secs_f64(seconds).max(MIN_POLL_INTERVAL);
+                    }
+                    argument => launch_args.push(argument.to_string()),
+                }
+                index += 1;
+            }
+            let (model_id, options) =
+                keypin::parse_launch_args(&launch_args).map_err(|error| anyhow!(error))?;
+            let models =
+                catalog::Catalog::load(&options.paths.catalog).map_err(|error| anyhow!(error))?;
+            let model = models
+                .find_model(&model_id)
+                .ok_or_else(|| anyhow!("unknown model '{model_id}'"))?;
+            options.paths.ensure().map_err(|error| anyhow!(error))?;
+            let launch = keypin::planned_launch(model, &options);
+            keypin::validate_launch(model, &options, &launch).map_err(|error| anyhow!(error))?;
+            let model_name = model.id.clone();
+            Ok(Some(Config {
+                poll_interval,
+                context: options.context,
+                model: model_name,
+                catalog: models,
+                keyhole: LaunchConfig {
+                    executable: launch.program,
+                    args: launch.args,
+                    env: launch.env,
+                    stop_dir: launch.stop_dir,
+                },
+                headless,
+            }))
+        }
+        command => bail!("Unknown command '{command}'\n\n{}", usage()),
     }
-
-    let executable = match keyhole_executable {
-        Some(executable) => executable,
-        None => bail!("--keyhole EXECUTABLE is required\n\n{}", usage()),
-    };
-    Ok(Some(Config {
-        poll_interval,
-        context,
-        keyhole: LaunchConfig {
-            executable,
-            args: keyhole_args,
-        },
-    }))
-}
-
-fn parse_context(value: &str) -> Result<u64> {
-    let (digits, multiplier) = match value.as_bytes().last().copied() {
-        Some(b'k') | Some(b'K') => (&value[..value.len() - 1], 1024_u64),
-        Some(b'm') | Some(b'M') => (&value[..value.len() - 1], 1024_u64 * 1024),
-        Some(b'g') | Some(b'G') => (&value[..value.len() - 1], 1024_u64 * 1024 * 1024),
-        _ => (value, 1),
-    };
-    let number = digits
-        .parse::<u64>()
-        .map_err(|_| anyhow!("Invalid context size: {value}"))?;
-    let parsed = number
-        .checked_mul(multiplier)
-        .ok_or_else(|| anyhow!("Context size is too large: {value}"))?;
-    if parsed == 0 {
-        bail!("Context size must be greater than zero");
-    }
-    Ok(parsed)
 }
 
 fn usage() -> &'static str {
-    "Usage: keyhole-dashboard --keyhole EXECUTABLE -- [Keyhole args...]\n\
+    "Usage: keypin serve MODEL [--headless] [options]\n\
      \n\
-     Options:\n\
-       --keyhole EXECUTABLE  Launch keyhole-cli with JSON lifecycle output (required)\n\
-       --poll-interval SECS  Hardware refresh interval (default: 2)\n\
-       --context N          Total context size for the writing gauge (dashboard only; examples: 4096, 128k, 2m)\n\
-       -h, --help            Show this help\n\
+     Commands:\n\
+       serve MODEL          Start keyhole-engine and show the dashboard\n\
+       list                 List models from models.toml\n\
      \n\
-     Example:\n\
-       keyhole-dashboard --keyhole keyhole-cli -- serve nemochonk-gsq-iq3s\n\
+     Serve options:\n\
+       --headless           Print engine logs instead of starting the TUI\n\
+       --poll-interval SECS Hardware refresh interval (default: 2)\n\
+       --ctx N|NK|NM|NG     Context size (default: 32768)\n\
+       -h, --help           Show this help\n\
+     \n\
+     Data defaults to $XDG_DATA_HOME/keypin or ~/.local/share/keypin.\n\
+     models.toml is created there on first use; KEYPIN_MODELS_TOML overrides its path.\n\
+     KEYPIN_MODELS, KEYPIN_ENGINE, KEYPIN_WARM, and KEYHOLE_ROOT override asset paths.\n\
+     Model downloads, hardware fitting, and rig locking are not implemented yet.\n\
      \n\
      Controls: 1-5 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }
@@ -172,9 +180,15 @@ impl Collector {
     fn collect(&mut self) -> Snapshot {
         Snapshot {
             inference: InferenceStatus::default(),
-            gpu: self.gpu_reader.read().unwrap_or_else(model::GpuStatus::unavailable),
+            gpu: self
+                .gpu_reader
+                .read()
+                .unwrap_or_else(model::GpuStatus::unavailable),
             memory: memory::read().unwrap_or_else(model::MemoryStatus::unavailable),
-            cpu: self.cpu_reader.read().unwrap_or_else(model::CpuStatus::unavailable),
+            cpu: self
+                .cpu_reader
+                .read()
+                .unwrap_or_else(model::CpuStatus::unavailable),
             disk: self
                 .disk_reader
                 .read()
@@ -184,7 +198,7 @@ impl Collector {
 }
 
 fn run_tui(config: Config) -> Result<()> {
-    let (keyhole_process, output) =
+    let (mut keyhole_process, output) =
         keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
 
     let terminate = Arc::new(AtomicBool::new(false));
@@ -199,12 +213,24 @@ fn run_tui(config: Config) -> Result<()> {
     terminal.clear()?;
 
     let mut log_lines: Vec<LogEntry> = Vec::new();
-    let result = event_loop(&mut terminal, &config, &terminate, output, &mut log_lines);
+    let result = event_loop(
+        &mut terminal,
+        &config,
+        &terminate,
+        &mut keyhole_process,
+        output,
+        &mut log_lines,
+    );
+    let _ = keyhole_process.shutdown();
     drop(keyhole_process);
 
     let cleanup_result: Result<()> = (|| {
         disable_raw_mode()?;
-        execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
+        execute!(
+            terminal.backend_mut(),
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        )?;
         terminal.show_cursor()?;
         Ok(())
     })();
@@ -215,11 +241,50 @@ fn run_tui(config: Config) -> Result<()> {
     Ok(())
 }
 
+fn run_headless(config: &Config) -> Result<()> {
+    let (mut process, output) = keyhole::spawn(&config.keyhole).map_err(|error| anyhow!(error))?;
+    let terminate = Arc::new(AtomicBool::new(false));
+    flag::register(SIGINT, Arc::clone(&terminate))?;
+    flag::register(SIGTERM, Arc::clone(&terminate))?;
+    eprintln!("Starting keyhole-engine for {}", config.model);
+    while !terminate.load(Ordering::Relaxed) {
+        while let Ok(line) = output.logs.try_recv() {
+            eprintln!("{line}");
+        }
+        if let Some(event) = process.poll() {
+            print_process_event(&event);
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = process.shutdown();
+    Ok(())
+}
+
+fn print_process_event(event: &keyhole::ProcessEvent) {
+    match event {
+        keyhole::ProcessEvent::Exited {
+            code,
+            signal,
+            stopped,
+        } => {
+            if *stopped {
+                eprintln!("keyhole-engine stopped");
+            } else if *code == Some(0) {
+                eprintln!("keyhole-engine exited");
+            } else {
+                eprintln!("keyhole-engine exited: code={code:?}, signal={signal:?}");
+            }
+        }
+        keyhole::ProcessEvent::Failed(error) => eprintln!("{error}"),
+    }
+}
+
 fn write_log_replay(mut output: impl io::Write, lines: &[LogEntry]) -> io::Result<()> {
     if lines.is_empty() {
         return Ok(());
     }
-    writeln!(output, "\nKeyhole log (buffered):")?;
+    writeln!(output, "\nkeypin log (buffered):")?;
     for entry in lines {
         writeln!(output, "{}", entry.line)?;
     }
@@ -230,6 +295,7 @@ fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     config: &Config,
     terminate: &Arc<AtomicBool>,
+    process: &mut keyhole::KeyholeProcess,
     output: keyhole::KeyholeOutput,
     log_lines: &mut Vec<LogEntry>,
 ) -> Result<()> {
@@ -247,12 +313,12 @@ fn event_loop(
             thread::sleep(poll_interval);
         }
     });
-    let mut log_parser = LogParser::new();
-    let mut log_status = InferenceStatus::default();
-    if let Some(context) = config.context {
-        log_parser = log_parser.with_context(context);
-        log_status.context = Some(context);
-    }
+    let mut log_parser = LogParser::new()
+        .with_context(config.context)
+        .with_model(config.model.clone())
+        .with_catalog(&config.catalog);
+    let mut log_status = log_parser.status();
+    log_status.detail = format!("Starting keyhole-engine for {}", config.model);
     let mut snapshot = Snapshot {
         inference: log_status.clone(),
         ..Snapshot::default()
@@ -286,15 +352,6 @@ fn event_loop(
         let mut should_draw = false;
         let log_page_size = ui::log_page_size(terminal.size()?.height);
 
-        while let Ok(event) = output.events.try_recv() {
-            if let Some(status) = log_parser.push_json(&event) {
-                log_status = status.clone();
-                snapshot.inference = status;
-                history.update(&snapshot);
-            }
-            should_draw = true;
-        }
-
         while let Ok(line) = output.logs.try_recv() {
             let entry = LogEntry {
                 timestamp: utc_timestamp_now(),
@@ -324,6 +381,43 @@ fn event_loop(
             should_draw = true;
         }
 
+        if let Some(event) = process.poll() {
+            match event {
+                keyhole::ProcessEvent::Exited {
+                    code,
+                    signal,
+                    stopped,
+                } => {
+                    let failed = !stopped && code != Some(0);
+                    log_status.state = if failed {
+                        InferenceState::Error
+                    } else {
+                        InferenceState::Offline
+                    };
+                    log_status.detail = if stopped {
+                        "keyhole-engine stopped".to_string()
+                    } else if failed {
+                        format!("keyhole-engine exited: code={code:?}, signal={signal:?}")
+                    } else {
+                        "keyhole-engine exited".to_string()
+                    };
+                    log_status.error = if failed {
+                        Some(log_status.detail.clone())
+                    } else {
+                        None
+                    };
+                }
+                keyhole::ProcessEvent::Failed(error) => {
+                    log_status.state = InferenceState::Error;
+                    log_status.detail = error.clone();
+                    log_status.error = Some(error);
+                }
+            }
+            snapshot.inference = log_status.clone();
+            history.update(&snapshot);
+            break;
+        }
+
         let animation_interval = match snapshot.inference.state {
             InferenceState::Reading
             | InferenceState::Writing
@@ -347,7 +441,9 @@ fn event_loop(
                 Event::Key(key) => {
                     match key.code {
                         KeyCode::Char('q') => break,
-                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break
+                        }
                         KeyCode::Tab | KeyCode::Right => selected_tab = selected_tab.next(),
                         KeyCode::BackTab | KeyCode::Left => selected_tab = selected_tab.previous(),
                         KeyCode::Up if selected_tab == ui::Tab::Log => {
@@ -438,7 +534,8 @@ fn event_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_context, write_log_replay, MIN_POLL_INTERVAL};
+    use super::{write_log_replay, MIN_POLL_INTERVAL};
+    use crate::keypin::parse_context;
     use crate::model::LogEntry;
 
     #[test]
@@ -485,7 +582,7 @@ mod tests {
         write_log_replay(&mut output, &lines).unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "\nKeyhole log (buffered):\nfirst line\nsecond line\n"
+            "\nkeypin log (buffered):\nfirst line\nsecond line\n"
         );
     }
 

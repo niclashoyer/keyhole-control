@@ -1,17 +1,18 @@
-use crate::model::{InferenceState, InferenceStatus, RequestRecord};
+use crate::{
+    catalog::Catalog,
+    model::{InferenceState, InferenceStatus, RequestRecord},
+};
 use regex::Regex;
+use std::collections::HashMap;
 
 const MAX_REQUESTS: usize = 50;
 
-/// Maps full serving names to short model codes.
-///
-/// FIXME: hardcoded for now; this should eventually be provided properly
-/// by the keyhole CLI instead.
-fn short_model_code(name: &str) -> String {
-    match name {
-        "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S" => "nemochonk-gsq-iq3s".to_string(),
-        _ => name.to_string(),
-    }
+/// Maps the engine's full serving names to the keypin catalog ids.
+fn short_model_code(model_codes: &HashMap<String, String>, name: &str) -> String {
+    model_codes
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| name.to_string())
 }
 
 struct LogPatterns {
@@ -54,6 +55,7 @@ pub struct LogParser {
     patterns: LogPatterns,
     requests: Vec<RequestRecord>,
     context_override: Option<u64>,
+    model_codes: HashMap<String, String>,
 }
 
 impl LogParser {
@@ -63,6 +65,7 @@ impl LogParser {
             patterns: LogPatterns::new(),
             requests: Vec::new(),
             context_override: None,
+            model_codes: HashMap::new(),
         }
     }
 
@@ -72,70 +75,26 @@ impl LogParser {
         self
     }
 
-    pub fn requests(&self) -> &[RequestRecord] {
-        &self.requests
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.status.model = model.into();
+        self
     }
 
-    /// Applies one `keyhole-cli serve --json` lifecycle event.
-    ///
-    /// The JSON stream does not contain token-level inference statistics; those
-    /// continue to come from `push_at` when engine stderr is available.
-    pub fn push_json(&mut self, line: &str) -> Option<InferenceStatus> {
-        let value: serde_json::Value = serde_json::from_str(line).ok()?;
-        let event = value.get("event")?.as_str()?;
-        let model = value.get("model").and_then(serde_json::Value::as_str);
-        let context = value.get("context").and_then(serde_json::Value::as_u64);
-        let Self {
-            status,
-            context_override,
-            ..
-        } = self;
+    pub fn with_catalog(mut self, catalog: &Catalog) -> Self {
+        self.model_codes = catalog
+            .models()
+            .iter()
+            .map(|model| (model.file_id.clone(), model.id.clone()))
+            .collect();
+        self
+    }
 
-        match event {
-            "start" => {
-                status.state = InferenceState::Starting;
-                if let Some(model) = model {
-                    status.model = short_model_code(model);
-                }
-                status.context = (*context_override).or(context);
-                status.detail = format!("Keyhole CLI: {event}");
-                status.error = None;
-            }
-            "waiting" | "loading" => {
-                status.state = InferenceState::Starting;
-                status.detail = format!("Keyhole CLI: {event}");
-            }
-            "ready" => {
-                status.state = InferenceState::Ready;
-                if let Some(model) = model {
-                    status.model = short_model_code(model);
-                }
-                status.context = (*context_override).or(context).or(status.context);
-                status.tokens = None;
-                status.prompt_tokens = None;
-                status.reading_total = None;
-                status.read_tok_per_sec = None;
-                status.write_tok_per_sec = None;
-                status.detail = format!("Keyhole CLI: {event}");
-                status.error = None;
-            }
-            "done" => {
-                status.state = InferenceState::Offline;
-                status.detail = format!("Keyhole CLI: {event}");
-                status.error = None;
-            }
-            "error" => {
-                status.state = InferenceState::Error;
-                status.error = value
-                    .get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| Some(format!("Keyhole CLI: {event}")));
-                status.detail = status.error.clone().unwrap_or_default();
-            }
-            _ => return None,
-        }
-        Some(status.clone())
+    pub fn status(&self) -> InferenceStatus {
+        self.status.clone()
+    }
+
+    pub fn requests(&self) -> &[RequestRecord] {
+        &self.requests
     }
 
     #[cfg(test)]
@@ -149,6 +108,7 @@ impl LogParser {
             patterns,
             requests,
             context_override,
+            model_codes,
         } = self;
         let found = if let Some(captures) = patterns.loaded.captures(line) {
             status.experts_vram = captures[2].parse::<u64>().ok();
@@ -157,7 +117,7 @@ impl LogParser {
             true
         } else if let Some(captures) = patterns.serving.captures(line) {
             status.state = InferenceState::Ready;
-            status.model = short_model_code(&captures[1]);
+            status.model = short_model_code(model_codes, &captures[1]);
             status.context = (*context_override).or_else(|| {
                 patterns
                     .serving_context
@@ -342,7 +302,8 @@ mod tests {
 
     #[test]
     fn serving_line_uses_short_model_code_when_known() {
-        let mut parser = LogParser::new();
+        let catalog = Catalog::bundled().unwrap();
+        let mut parser = LogParser::new().with_catalog(&catalog);
         let status = parser
             .push("serving NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S on local context of 4096 tokens")
             .unwrap();
@@ -412,62 +373,6 @@ mod tests {
             parser.requests().last().unwrap().id,
             format!("request-{MAX_REQUESTS}")
         );
-    }
-
-    #[test]
-    fn json_lifecycle_events_drive_model_context_and_state() {
-        let mut parser = LogParser::new();
-        let started = parser
-            .push_json(r#"{"event":"start","model":"keyhole-model","context":4096}"#)
-            .unwrap();
-        assert_eq!(started.state, InferenceState::Starting);
-        assert_eq!(started.model, "keyhole-model");
-        assert_eq!(started.context, Some(4096));
-
-        assert_eq!(
-            parser
-                .push_json(r#"{"event":"loading","pid":123}"#)
-                .unwrap()
-                .state,
-            InferenceState::Starting
-        );
-        let ready = parser
-            .push_json(r#"{"event":"ready","model":"keyhole-model","context":4096}"#)
-            .unwrap();
-        assert_eq!(ready.state, InferenceState::Ready);
-        assert_eq!(ready.model, "keyhole-model");
-        assert_eq!(ready.context, Some(4096));
-        assert_eq!(
-            parser
-                .push_json(r#"{"event":"done","model":"keyhole-model","stopped":true}"#)
-                .unwrap()
-                .state,
-            InferenceState::Offline
-        );
-    }
-
-    #[test]
-    fn json_errors_and_context_overrides_are_preserved() {
-        let mut parser = LogParser::new().with_context(8192);
-        let started = parser
-            .push_json(r#"{"event":"start","model":"keyhole-model","context":4096}"#)
-            .unwrap();
-        assert_eq!(started.context, Some(8192));
-
-        let failed = parser
-            .push_json(r#"{"event":"error","message":"the device was lost"}"#)
-            .unwrap();
-        assert_eq!(failed.state, InferenceState::Error);
-        assert_eq!(failed.error.as_deref(), Some("the device was lost"));
-        assert_eq!(failed.context, Some(8192));
-    }
-
-    #[test]
-    fn ignores_invalid_json_and_unknown_events() {
-        let mut parser = LogParser::new();
-        assert!(parser.push_json("not JSON").is_none());
-        assert!(parser.push_json(r#"{"event":"unknown"}"#).is_none());
-        assert!(parser.push_json(r#"{"message":"missing event"}"#).is_none());
     }
 
     #[test]

@@ -1,15 +1,15 @@
 use crate::model::GpuStatus;
 
-#[cfg(windows)]
-use std::{
-    process::Command,
-    time::{Duration, Instant},
-};
 #[cfg(target_os = "linux")]
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+};
+#[cfg(windows)]
+use std::{
+    process::Command,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -38,9 +38,7 @@ pub fn read() -> Result<GpuStatus, String> {
 
     let selected = devices
         .iter()
-        .max_by_key(|(_, device)| {
-            read_u64(&device.join("mem_info_vram_total")).unwrap_or(0)
-        })
+        .max_by_key(|(_, device)| read_u64(&device.join("mem_info_vram_total")).unwrap_or(0))
         .cloned();
     let Some((device_id, device)) = selected else {
         return Err("No AMD GPU with memory sysfs metrics found".into());

@@ -392,9 +392,7 @@ fn draw_inference(frame: &mut Frame, area: Rect, status: &InferenceStatus) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let state_style = match status.state {
-        InferenceState::Offline | InferenceState::Error => {
-            Style::default().fg(RED).bg(BACKGROUND)
-        }
+        InferenceState::Offline | InferenceState::Error => Style::default().fg(RED).bg(BACKGROUND),
         InferenceState::Writing => Style::default().fg(GREEN).bg(BACKGROUND),
         _ => Style::default().fg(CYAN).bg(BACKGROUND),
     };
@@ -712,10 +710,7 @@ fn draw_cpu(frame: &mut Frame, area: Rect, cpu: &CpuStatus, gpu: &GpuStatus) {
             "Power",
             format_power(cpu.power_watts, cpu.power_limit_watts),
         ),
-        labeled(
-            "System est. (CPU+GPU)",
-            format_power(system_power, None),
-        ),
+        labeled("System est. (CPU+GPU)", format_power(system_power, None)),
     ];
     if let Some(error) = &cpu.error {
         details.push(labeled("Error", error.clone()));
@@ -1695,9 +1690,7 @@ mod tests {
         let backend = TestBackend::new(100, 6);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| {
-                draw_logo(frame, Rect::new(0, 0, 100, 6), &InferenceState::Reading, 0)
-            })
+            .draw(|frame| draw_logo(frame, Rect::new(0, 0, 100, 6), &InferenceState::Reading, 0))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -1775,10 +1768,7 @@ mod tests {
                 .find(|(area, candidate)| *candidate == tab && area.height == 1)
                 .unwrap();
             assert_eq!(tab_at(&regions, area.x, area.y), Some(tab));
-            assert_eq!(
-                tab_at(&regions, area.x + area.width - 1, area.y),
-                Some(tab)
-            );
+            assert_eq!(tab_at(&regions, area.x + area.width - 1, area.y), Some(tab));
         }
         assert_eq!(tab_at(&regions, 0, 0), None);
     }
@@ -1792,25 +1782,19 @@ mod tests {
             .filter(|(area, _)| area.height > 1)
             .collect();
         assert_eq!(
-            panes.iter().filter(|(_, tab)| *tab == Tab::Hardware).count(),
+            panes
+                .iter()
+                .filter(|(_, tab)| *tab == Tab::Hardware)
+                .count(),
             3
         );
         assert_eq!(
             panes.iter().filter(|(_, tab)| *tab == Tab::Trends).count(),
             1
         );
-        let (gpu, _) = panes
-            .iter()
-            .find(|(_, tab)| *tab == Tab::Hardware)
-            .unwrap();
-        assert_eq!(
-            tab_at(&regions, gpu.x + 1, gpu.y + 1),
-            Some(Tab::Hardware)
-        );
-        let (inference, _) = panes
-            .iter()
-            .find(|(_, tab)| *tab == Tab::Trends)
-            .unwrap();
+        let (gpu, _) = panes.iter().find(|(_, tab)| *tab == Tab::Hardware).unwrap();
+        assert_eq!(tab_at(&regions, gpu.x + 1, gpu.y + 1), Some(Tab::Hardware));
+        let (inference, _) = panes.iter().find(|(_, tab)| *tab == Tab::Trends).unwrap();
         assert_eq!(
             tab_at(&regions, inference.x + 1, inference.y + 1),
             Some(Tab::Trends)

@@ -86,7 +86,7 @@ impl Default for InferenceStatus {
             requests: None,
             experts_vram: None,
             experts_ram: None,
-            detail: "Waiting for Keyhole CLI output".into(),
+            detail: "Waiting for keyhole-engine output".into(),
             error: None,
         }
     }

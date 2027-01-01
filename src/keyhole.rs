@@ -1,33 +1,75 @@
 use std::{
+    collections::BTreeMap,
+    fs,
     io::{BufRead, BufReader, Read},
+    path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::atomic::{AtomicU64, Ordering},
+    sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
 };
 
-const OUTPUT_CHANNEL_CAPACITY: usize = 1024;
+static NEXT_STOP_FILE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(unix)]
+const SIGTERM: i32 = libc::SIGTERM;
+#[cfg(unix)]
+const SIGKILL: i32 = libc::SIGKILL;
+#[cfg(not(unix))]
+const SIGTERM: i32 = 0;
+#[cfg(not(unix))]
+const SIGKILL: i32 = 0;
 
 #[derive(Clone)]
 pub struct LaunchConfig {
-    pub executable: String,
+    pub executable: PathBuf,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub stop_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessEvent {
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+        stopped: bool,
+    },
+    Failed(String),
 }
 
 pub struct KeyholeProcess {
     child: Child,
+    stop_file: PathBuf,
+    stop_requested: bool,
+    stop_deadline: Option<Instant>,
+    term_sent: bool,
+    kill_deadline: Option<Instant>,
 }
 
 pub struct KeyholeOutput {
-    pub events: Receiver<String>,
     pub logs: Receiver<String>,
 }
 
 pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), String> {
+    fs::create_dir_all(&config.stop_dir)
+        .map_err(|error| format!("Could not create stop directory: {error}"))?;
+    let sequence = NEXT_STOP_FILE.fetch_add(1, Ordering::Relaxed);
+    let stop_file = config
+        .stop_dir
+        .join(format!("keypin-{}-{sequence}.stop", std::process::id()));
+    match fs::remove_file(&stop_file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not clear stop file: {error}")),
+    }
+
     let mut command = Command::new(&config.executable);
     command
-        .arg("--json")
         .args(&config.args)
+        .envs(&config.env)
+        .env("KEYHOLE_STOP", &stop_file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -37,29 +79,37 @@ pub fn spawn(config: &LaunchConfig) -> Result<(KeyholeProcess, KeyholeOutput), S
         command.process_group(0);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("Cannot launch Keyhole {}: {error}", config.executable))?;
+    let mut child = command.spawn().map_err(|error| {
+        let _ = fs::remove_file(&stop_file);
+        format!(
+            "Cannot launch keyhole-engine {}: {error}",
+            config.executable.display()
+        )
+    })?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("Could not capture Keyhole output".into());
+        let _ = fs::remove_file(&stop_file);
+        return Err("Could not capture keyhole-engine output".into());
     };
 
-    let (event_sender, event_receiver) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
-    let (log_sender, log_receiver) = mpsc::sync_channel(OUTPUT_CHANNEL_CAPACITY);
-    forward_output(stdout, event_sender);
+    let (log_sender, log_receiver) = mpsc::channel();
+    forward_output(stdout, log_sender.clone());
     forward_output(stderr, log_sender);
     Ok((
-        KeyholeProcess { child },
-        KeyholeOutput {
-            events: event_receiver,
-            logs: log_receiver,
+        KeyholeProcess {
+            child,
+            stop_file,
+            stop_requested: false,
+            stop_deadline: None,
+            term_sent: false,
+            kill_deadline: None,
         },
+        KeyholeOutput { logs: log_receiver },
     ))
 }
 
-fn forward_output<R>(output: R, sender: SyncSender<String>)
+fn forward_output<R>(output: R, sender: Sender<String>)
 where
     R: Read + Send + 'static,
 {
@@ -82,6 +132,107 @@ where
     });
 }
 
+impl KeyholeProcess {
+    pub fn poll(&mut self) -> Option<ProcessEvent> {
+        if self.stop_file.exists() && !self.stop_requested {
+            self.stop_requested = true;
+            self.stop_deadline = Some(Instant::now() + Duration::from_secs(3));
+        }
+        let now = Instant::now();
+        if self.stop_requested && !self.term_sent {
+            if self
+                .stop_deadline
+                .map(|deadline| now >= deadline)
+                .unwrap_or(false)
+            {
+                self.signal_group(SIGTERM);
+                self.term_sent = true;
+                self.kill_deadline = Some(now + Duration::from_secs(2));
+            }
+        }
+        if self.term_sent
+            && self
+                .kill_deadline
+                .map(|deadline| now >= deadline)
+                .unwrap_or(false)
+        {
+            self.signal_group(SIGKILL);
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                let stopped = self.stop_requested || self.stop_file.exists();
+                let _ = fs::remove_file(&self.stop_file);
+                Some(ProcessEvent::Exited {
+                    code: status.code(),
+                    signal: exit_signal(status),
+                    stopped,
+                })
+            }
+            Ok(None) => None,
+            Err(error) => {
+                let _ = fs::remove_file(&self.stop_file);
+                Some(ProcessEvent::Failed(format!(
+                    "Could not wait for keyhole-engine: {error}"
+                )))
+            }
+        }
+    }
+
+    pub fn request_stop(&mut self) -> Result<(), String> {
+        if self
+            .child
+            .try_wait()
+            .map(|status| status.is_some())
+            .unwrap_or(true)
+        {
+            return Ok(());
+        }
+        fs::write(&self.stop_file, "")
+            .map_err(|error| format!("Could not write stop file: {error}"))?;
+        self.stop_requested = true;
+        self.stop_deadline = Some(Instant::now() + Duration::from_secs(3));
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) -> Option<ProcessEvent> {
+        if let Err(error) = self.request_stop() {
+            self.signal_group(SIGTERM);
+            self.term_sent = true;
+            self.kill_deadline = Some(Instant::now() + Duration::from_secs(2));
+            eprintln!("{error}");
+        }
+        loop {
+            if let Some(event) = self.poll() {
+                return Some(event);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&mut self, signal: i32) {
+        unsafe {
+            libc::kill(-(self.child.id() as i32), signal);
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn signal_group(&mut self, _signal: i32) {
+        let _ = self.child.kill();
+    }
+}
+
+#[cfg(unix)]
+fn exit_signal(status: std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal()
+}
+
+#[cfg(not(unix))]
+fn exit_signal(_status: std::process::ExitStatus) -> Option<i32> {
+    None
+}
+
 impl Drop for KeyholeProcess {
     fn drop(&mut self) {
         if self
@@ -90,43 +241,9 @@ impl Drop for KeyholeProcess {
             .map(|status| status.is_some())
             .unwrap_or(true)
         {
+            let _ = fs::remove_file(&self.stop_file);
             return;
         }
-
-        #[cfg(unix)]
-        let pid = self.child.id() as i32;
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(-pid, libc::SIGTERM);
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill();
-        }
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if self
-                .child
-                .try_wait()
-                .map(|status| status.is_some())
-                .unwrap_or(true)
-            {
-                return;
-            }
-            if Instant::now() >= deadline {
-                #[cfg(unix)]
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = self.child.kill();
-                }
-                let _ = self.child.wait();
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        self.shutdown();
     }
 }
