@@ -30,7 +30,7 @@ const ORANGE: Color = Color::Rgb(255, 120, 70);
 const LOGO_WHITE: Color = Color::Rgb(255, 255, 255);
 const LOGO_TAIL: Color = Color::Rgb(255, 200, 150);
 const LOGO_TAIL_FADE: Color = Color::Rgb(255, 150, 90);
-const MAX_DASHBOARD_WIDTH: u16 = 120;
+const MAX_DASHBOARD_WIDTH: u16 = 140;
 const MAX_DASHBOARD_HEIGHT: u16 = 30;
 const KEYHOLE_LOGO: [&str; 6] = [
     r#"   .---------.   _  __           _           _      "#,

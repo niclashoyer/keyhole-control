@@ -7,6 +7,9 @@ JSON lifecycle stream.
 
 Used as a local inference experiment, use at your own risk.
 
+See [KEYHOLE_UPDATES.md](KEYHOLE_UPDATES.md) for the checklist to follow when
+Keyhole changes its catalog, engine, wrapper, or fitting logic.
+
 ![Keyhole TUI dashboard](tui-screenshot.png)
 
 ## Installation

@@ -1,6 +1,7 @@
 mod catalog;
 mod cpu;
 mod disk;
+mod fit;
 mod gpu;
 mod history;
 mod inference;
@@ -117,7 +118,8 @@ fn parse_args() -> Result<Option<Config>> {
                 .find_model(&model_id)
                 .ok_or_else(|| anyhow!("unknown model '{model_id}'"))?;
             options.paths.ensure().map_err(|error| anyhow!(error))?;
-            let launch = keypin::planned_launch(model, &options);
+            let hardware = fit::Hardware::read();
+            let launch = keypin::planned_launch_with_hardware(model, &options, hardware.as_ref());
             keypin::validate_launch(model, &options, &launch).map_err(|error| anyhow!(error))?;
             let model_name = model.id.clone();
             let connection = ui::ConnectionInfo {
@@ -154,7 +156,10 @@ fn usage() -> &'static str {
      Serve options:\n\
        --headless           Print engine logs instead of starting the TUI\n\
        --poll-interval SECS Hardware refresh interval (default: 2)\n\
+       --faster-reading     Enable fast prompt reading (default)\n\
+       --no-faster-reading  Disable fast prompt reading\n\
        --ctx N|NK|NM|NG     Context size (default: 32768)\n\
+       --ram-gb GB          Override automatic NemoChonk RAM fitting\n\
        --port PORT          Engine port (default: 8080)\n\
        --lan                Listen on all local addresses; reuse or generate a LAN key\n\
        --lan-filter ADDRS   LAN destination IPv4/IPv6 addresses, comma-separated\n\
@@ -163,10 +168,11 @@ fn usage() -> &'static str {
      \n\
      Data defaults to $XDG_DATA_HOME/keypin or ~/.local/share/keypin.\n\
      models.toml is created there on first use; KEYPIN_MODELS_TOML overrides its path.\n\
-     config.toml stores optional port/context defaults and generated LAN keys.\n\
+     config.toml stores optional port/context/fast-reading defaults and generated LAN keys.\n\
      KEYPIN_CONFIG overrides the config path; KEYPIN_MODELS, KEYPIN_ENGINE, KEYPIN_WARM,\n\
      and KEYHOLE_ROOT override asset paths.\n\
-     Model downloads, hardware fitting, and rig locking are not implemented yet.\n\
+     NemoChonk fitting uses detected RAM/VRAM; KEYHOLE_RAM_GB or --ram-gb overrides it.\n\
+     Model downloads and rig locking are not implemented yet.\n\
      \n\
      Controls: 1-6 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }
@@ -297,7 +303,7 @@ fn write_log_replay(mut output: impl io::Write, lines: &[LogEntry]) -> io::Resul
     if lines.is_empty() {
         return Ok(());
     }
-    writeln!(output, "\nkeypin log (buffered):")?;
+    writeln!(output, "\nkeyhole engine log (buffered):")?;
     for entry in lines {
         writeln!(output, "{}", entry.line)?;
     }
@@ -597,7 +603,7 @@ mod tests {
         write_log_replay(&mut output, &lines).unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "\nkeypin log (buffered):\nfirst line\nsecond line\n"
+            "\nkeyhole engine log (buffered):\nfirst line\nsecond line\n"
         );
     }
 

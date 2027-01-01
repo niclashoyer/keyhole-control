@@ -123,6 +123,7 @@ struct Config {
     lan_key: Option<String>,
     port: Option<u16>,
     context: Option<u64>,
+    faster_reading: Option<bool>,
 }
 
 fn read_config(path: &Path) -> Result<toml::Table, String> {
@@ -171,6 +172,12 @@ fn load_config(path: &Path) -> Result<Config, String> {
             )
         })?;
         config.context = Some(context);
+    }
+    if let Some(value) = table.get("faster_reading") {
+        config.faster_reading =
+            Some(value.as_bool().ok_or_else(|| {
+                format!("faster_reading in {} must be a boolean", path.display())
+            })?);
     }
 
     Ok(config)
@@ -260,13 +267,14 @@ fn finish_lan_options(options: &mut LaunchOptions) -> Result<(), String> {
 pub struct LaunchOptions {
     pub paths: Paths,
     pub context: u64,
-    pub ram_gb: String,
+    pub ram_gb: Option<String>,
     pub port: u16,
     pub lan: bool,
     pub address: Option<String>,
     pub api_key: Option<String>,
     pub head: bool,
     pub vision: bool,
+    pub faster_reading: bool,
     pub spare_gb: String,
     pub sampling: String,
     pub park: String,
@@ -279,7 +287,7 @@ impl LaunchOptions {
             .and_then(|value| parse_context(&value).ok())
             .or(config.context)
             .unwrap_or(32_768);
-        let ram_gb = env::var("KEYHOLE_RAM_GB").unwrap_or_else(|_| "24".to_string());
+        let ram_gb = env::var("KEYHOLE_RAM_GB").ok();
         let port = env::var("KEYHOLE_PORT")
             .ok()
             .and_then(|value| value.parse().ok())
@@ -298,6 +306,11 @@ impl LaunchOptions {
         let vision = env::var("KEYHOLE_VISION")
             .map(|value| value != "0")
             .unwrap_or(true);
+        let faster_reading = env::var("KEYHOLE_READ16")
+            .ok()
+            .map(|value| value != "0")
+            .or(config.faster_reading)
+            .unwrap_or(true);
         let spare_gb = env::var("KEYHOLE_SPARE_GB").unwrap_or_else(|_| "0.6".to_string());
         let sampling = env::var("KEYHOLE_SAMPLING").unwrap_or_else(|_| "model".to_string());
         let park = env::var("KEYHOLE_PARK").unwrap_or_else(|_| "2".to_string());
@@ -311,6 +324,7 @@ impl LaunchOptions {
             api_key,
             head,
             vision,
+            faster_reading,
             spare_gb,
             sampling,
             park,
@@ -335,6 +349,23 @@ pub struct Launch {
 }
 
 pub fn planned_launch(model: &Model, options: &LaunchOptions) -> Launch {
+    planned_launch_with_hardware(model, options, None)
+}
+
+pub fn planned_launch_with_hardware(
+    model: &Model,
+    options: &LaunchOptions,
+    hardware: Option<&crate::fit::Hardware>,
+) -> Launch {
+    let ram_gb = options
+        .ram_gb
+        .clone()
+        .or_else(|| {
+            hardware
+                .and_then(|hardware| crate::fit::fit_nemo(model, options.context, hardware))
+                .map(|result| result.ram_gb.to_string())
+        })
+        .unwrap_or_else(|| "24".to_string());
     let model_path = model
         .directory(&options.paths.models)
         .join(model.shards[0].name.as_str());
@@ -346,7 +377,7 @@ pub fn planned_launch(model: &Model, options: &LaunchOptions) -> Launch {
         "--ctx".to_string(),
         options.context.to_string(),
         "--ram-gb".to_string(),
-        options.ram_gb.clone(),
+        ram_gb,
     ];
     if options.head {
         if let Some(extra) = &model.head {
@@ -372,6 +403,10 @@ pub fn planned_launch(model: &Model, options: &LaunchOptions) -> Launch {
     environment.insert("KEYHOLE_SPARE_GB".to_string(), options.spare_gb.clone());
     environment.insert("KEYHOLE_SAMPLING".to_string(), options.sampling.clone());
     environment.insert("KEYHOLE_PARK".to_string(), options.park.clone());
+    environment.insert(
+        "KEYHOLE_READ16".to_string(),
+        if options.faster_reading { "1" } else { "0" }.to_string(),
+    );
     if let Some(address) = &options.address {
         environment.insert("KEYHOLE_LAN_AT".to_string(), address.clone());
     }
@@ -438,6 +473,7 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     let mut api_key = None;
     let mut head = None;
     let mut vision = None;
+    let mut faster_reading = None;
     let mut spare_gb = None;
     let mut sampling = None;
     let mut park = None;
@@ -460,6 +496,8 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
             "--no-head" => head = Some(false),
             "--vision" => vision = Some(true),
             "--no-vision" => vision = Some(false),
+            "--faster-reading" => faster_reading = Some(true),
+            "--no-faster-reading" => faster_reading = Some(false),
             "--spare-gb" => spare_gb = Some(take_value(args, &mut index)?),
             "--sampling" => sampling = Some(take_value(args, &mut index)?),
             "--park" => park = Some(take_value(args, &mut index)?),
@@ -474,7 +512,7 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
         options.context = value;
     }
     if let Some(value) = ram_gb {
-        options.ram_gb = value;
+        options.ram_gb = Some(value);
     }
     if let Some(value) = port {
         options.port = value;
@@ -493,6 +531,9 @@ pub fn parse_launch_args(args: &[String]) -> Result<(String, LaunchOptions), Str
     }
     if let Some(value) = vision {
         options.vision = value;
+    }
+    if let Some(value) = faster_reading {
+        options.faster_reading = value;
     }
     if let Some(value) = spare_gb {
         options.spare_gb = value;
@@ -552,13 +593,14 @@ mod tests {
         LaunchOptions {
             paths: test_paths(),
             context: 32_768,
-            ram_gb: "24".to_string(),
+            ram_gb: None,
             port: 8080,
             lan: false,
             address: None,
             api_key: None,
             head: true,
             vision: true,
+            faster_reading: true,
             spare_gb: "0.6".to_string(),
             sampling: "model".to_string(),
             park: "2".to_string(),
@@ -594,6 +636,57 @@ mod tests {
         assert!(launch.args.contains(&"24".to_string()));
         assert_eq!(launch.env.get("KEYHOLE_PARK"), Some(&"2".to_string()));
         assert_eq!(launch.env.get("KEYHOLE_SPARE_GB"), Some(&"0.6".to_string()));
+        assert_eq!(launch.env.get("KEYHOLE_READ16"), Some(&"1".to_string()));
+    }
+
+    #[test]
+    fn nemo_hardware_fit_regression() {
+        let mut options = test_options();
+        options.context = 131_072;
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq3s").unwrap();
+        let hardware = crate::fit::Hardware {
+            ram_bytes: 64_816_660_480,
+            gpu_bytes: Some(21_458_059_264),
+        };
+        let launch = planned_launch_with_hardware(model, &options, Some(&hardware));
+        let ram = launch
+            .args
+            .iter()
+            .position(|argument| argument == "--ram-gb")
+            .map(|index| launch.args[index + 1].as_str())
+            .unwrap();
+        assert_eq!(ram, "26");
+    }
+
+    #[test]
+    fn explicit_ram_overrides_hardware_fit() {
+        let mut options = test_options();
+        options.context = 131_072;
+        options.ram_gb = Some("30".to_string());
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq3s").unwrap();
+        let hardware = crate::fit::Hardware {
+            ram_bytes: 64_816_660_480,
+            gpu_bytes: Some(21_458_059_264),
+        };
+        let launch = planned_launch_with_hardware(model, &options, Some(&hardware));
+        let index = launch
+            .args
+            .iter()
+            .position(|argument| argument == "--ram-gb")
+            .unwrap();
+        assert_eq!(launch.args[index + 1], "30");
+    }
+
+    #[test]
+    fn fast_reading_can_be_disabled() {
+        let mut options = test_options();
+        options.faster_reading = false;
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
+        let launch = planned_launch(model, &options);
+        assert_eq!(launch.env.get("KEYHOLE_READ16"), Some(&"0".to_string()));
     }
 
     #[test]
@@ -643,13 +736,14 @@ mod tests {
         let path = directory.join("config.toml");
         fs::write(
             &path,
-            "port = 9090\ncontext = \"128k\"\nunknown = \"keep\"\n",
+            "port = 9090\ncontext = \"128k\"\nfaster_reading = false\nunknown = \"keep\"\n",
         )
         .unwrap();
 
         let config = load_config(&path).unwrap();
         assert_eq!(config.port, Some(9090));
         assert_eq!(config.context, Some(131_072));
+        assert_eq!(config.faster_reading, Some(false));
 
         save_lan_key(&path, "generated-key-1234").unwrap();
         let table = read_config(&path).unwrap();
@@ -678,10 +772,12 @@ mod tests {
             lan_key: None,
             port: Some(9090),
             context: Some(131_072),
+            faster_reading: Some(false),
         };
         let options = LaunchOptions::from_env(test_paths(), &config);
         assert_eq!(options.port, 9090);
         assert_eq!(options.context, 131_072);
+        assert!(!options.faster_reading);
     }
 
     #[test]

@@ -45,12 +45,29 @@ impl Extra {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NemoFit {
+    pub experts: u64,
+    pub slot_bytes: u64,
+    pub mean_bytes: u64,
+    pub fixed_bytes: u64,
+    pub vram_experts: u64,
+    pub head_experts: u64,
+    pub head_slot_bytes: u64,
+    pub head_mean_bytes: u64,
+    #[serde(default)]
+    pub sizes: Option<Vec<(u64, u64)>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     pub id: String,
     pub file_id: String,
     pub folder: String,
     pub repo: String,
     pub revision: String,
+    #[serde(default)]
+    pub fit: Option<NemoFit>,
     pub shards: Vec<Shard>,
     #[serde(default)]
     pub head: Option<Extra>,
@@ -93,10 +110,31 @@ impl Catalog {
         Self::parse(BUNDLED_CATALOG)
     }
 
+    fn with_bundled_fit(mut self) -> Result<Self, String> {
+        let bundled = Self::bundled()?;
+        for model in &mut self.models {
+            if model.fit.is_some() {
+                continue;
+            }
+            if let Some(fit) = bundled.models.iter().find(|candidate| {
+                candidate.id == model.id
+                    && candidate.file_id == model.file_id
+                    && candidate.repo == model.repo
+                    && candidate.revision == model.revision
+            }) {
+                model.fit = fit.fit.clone();
+            }
+        }
+        Ok(self)
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
-            Ok(source) => Self::parse(&source)
-                .map_err(|error| format!("could not load {}: {error}", path.display())),
+            Ok(source) => {
+                let catalog = Self::parse(&source)
+                    .map_err(|error| format!("could not load {}: {error}", path.display()))?;
+                catalog.with_bundled_fit()
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let catalog = Self::bundled()
                     .map_err(|error| format!("could not load bundled catalog: {error}"))?;
@@ -287,6 +325,25 @@ sha256 = "abc"
                 .download_url(&catalog.find_model("custom").unwrap().shards[0]),
             "https://huggingface.co/example/custom/resolve/abc123/custom.gguf"
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn old_user_catalog_inherits_bundled_fit_metadata() {
+        let directory = temp_dir("catalog-old-fit");
+        let path = directory.join("models.toml");
+        let source = BUNDLED_CATALOG
+            .lines()
+            .filter(|line| !line.starts_with("fit = "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, source).unwrap();
+        let catalog = Catalog::load(&path).unwrap();
+        assert!(catalog
+            .find_model("nemochonk-gsq-iq3s")
+            .unwrap()
+            .fit
+            .is_some());
         fs::remove_dir_all(directory).unwrap();
     }
 
