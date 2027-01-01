@@ -8,10 +8,11 @@ use crate::{
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Paragraph, Row, Scrollbar, ScrollbarOrientation,
-        ScrollbarState, Table, Wrap,
+        Axis, Block, BorderType, Borders, Chart, Dataset, GraphType, Paragraph, Row, Scrollbar,
+        ScrollbarOrientation, ScrollbarState, Table, Wrap,
     },
     Frame,
 };
@@ -380,6 +381,18 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
         ("RAM used", &history.ram_gib, "GiB", GREEN),
         ("CPU load", &history.cpu, "%", CYAN),
     ];
+    let column_count = if inner.width >= 90 && inner.height >= 24 {
+        3
+    } else if inner.width >= 60 && inner.height >= 28 {
+        2
+    } else {
+        0
+    };
+    if column_count > 0 {
+        draw_trend_charts(frame, inner, &metrics, column_count);
+        return;
+    }
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(vec![Constraint::Length(3); metrics.len()])
@@ -412,6 +425,122 @@ fn draw_trends(frame: &mut Frame, area: Rect, history: &History) {
             spark_area,
         );
     }
+}
+
+fn draw_trend_charts(
+    frame: &mut Frame,
+    area: Rect,
+    metrics: &[(&str, &VecDeque<f64>, &str, Color)],
+    column_count: usize,
+) {
+    let row_count = (metrics.len() + column_count - 1) / column_count;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(vec![Constraint::Min(6); row_count])
+        .split(area);
+    for (index, metric) in metrics.iter().enumerate() {
+        let (title, values, unit, color) = *metric;
+        let row = index / column_count;
+        let column = index % column_count;
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints(vec![
+                Constraint::Ratio(1, column_count as u32);
+                column_count
+            ])
+            .split(rows[row]);
+        draw_trend_chart(frame, columns[column], title, values, unit, color);
+    }
+}
+
+fn draw_trend_chart(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    values: &VecDeque<f64>,
+    unit: &str,
+    color: Color,
+) {
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .style(base_style())
+        .border_style(border_style());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+    frame.render_widget(
+        Paragraph::new(format!("{title}: {}", metric_stats(values, unit))).style(base_style()),
+        rows[0],
+    );
+    let chart_area = rows[1];
+    if values.is_empty() {
+        frame.render_widget(Paragraph::new("n/a").style(muted_style()), chart_area);
+        return;
+    }
+    if chart_area.width < 20 || chart_area.height < 3 {
+        frame.render_widget(
+            Paragraph::new(sparkline(values, chart_area.width as usize))
+                .style(Style::default().fg(color).bg(BACKGROUND)),
+            chart_area,
+        );
+        return;
+    }
+
+    let points = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (index as f64, *value))
+        .collect::<Vec<_>>();
+    let y_bounds = trend_chart_bounds(values);
+    let x_max = if points.len() == 1 {
+        1.0
+    } else {
+        (points.len() - 1) as f64
+    };
+    let dataset = Dataset::default()
+        .data(&points)
+        .marker(Marker::Braille)
+        .graph_type(GraphType::Line)
+        .style(Style::default().fg(color).bg(BACKGROUND));
+    let chart = Chart::new(vec![dataset])
+        .style(base_style())
+        .x_axis(
+            Axis::default()
+                .bounds([0.0, x_max])
+                .labels([String::from("0"), format!("{x_max:.0}")])
+                .style(muted_style()),
+        )
+        .y_axis(
+            Axis::default()
+                .bounds(y_bounds)
+                .labels([format!("{:.1}", y_bounds[0]), format!("{:.1}", y_bounds[1])])
+                .style(muted_style()),
+        )
+        .legend_position(None);
+    frame.render_widget(chart, chart_area);
+}
+
+fn trend_chart_bounds(values: &VecDeque<f64>) -> [f64; 2] {
+    if values.is_empty() {
+        return [0.0, 1.0];
+    }
+    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let padding = if (max - min).abs() < f64::EPSILON {
+        (min.abs() * 0.1).max(1.0)
+    } else {
+        (max - min) * 0.1
+    };
+    [min - padding, max + padding]
 }
 
 fn draw_hardware(frame: &mut Frame, area: Rect, snapshot: &Snapshot) {
@@ -1659,6 +1788,98 @@ mod tests {
             .find(|row| row.contains("Overview") && row.contains("Trends"))
             .unwrap();
         assert!(tab_row.find("Requests").unwrap() < tab_row.find("Log").unwrap());
+    }
+
+    #[test]
+    fn trend_chart_renders_axes_for_short_constant_history() {
+        let values = VecDeque::from([42.0, 42.0]);
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_trend_chart(
+                    frame,
+                    Rect::new(0, 0, 40, 10),
+                    "GPU power",
+                    &values,
+                    "W",
+                    YELLOW,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("GPU power: 42 W  avg 42  peak 42"));
+        assert!(content.contains("37.8"));
+        assert!(content.contains("46.2"));
+    }
+
+    #[test]
+    fn trend_chart_shows_na_for_empty_history() {
+        let values = VecDeque::new();
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_trend_chart(
+                    frame,
+                    Rect::new(0, 0, 40, 10),
+                    "GPU load",
+                    &values,
+                    "%",
+                    CYAN,
+                );
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(content.contains("GPU load: n/a"));
+        assert!(content.contains("n/a"));
+    }
+
+    #[test]
+    fn trend_charts_include_gpu_and_system_metrics() {
+        let history = History {
+            read_tok_s: VecDeque::from([10.0, 20.0]),
+            write_tok_s: VecDeque::from([5.0]),
+            gpu_util: VecDeque::from([50.0, 75.0]),
+            gpu_temp: VecDeque::from([60.0, 65.0]),
+            gpu_power: VecDeque::from([100.0, 150.0]),
+            ram_gib: VecDeque::from([20.0, 24.0]),
+            cpu: VecDeque::from([30.0, 40.0]),
+        };
+        let metrics: [(&str, &VecDeque<f64>, &str, Color); 7] = [
+            ("Read tok/s", &history.read_tok_s, "tok/s", CYAN),
+            ("Decode/write tok/s", &history.write_tok_s, "tok/s", GREEN),
+            ("GPU load", &history.gpu_util, "%", CYAN),
+            ("GPU temperature", &history.gpu_temp, "C", ORANGE),
+            ("GPU power", &history.gpu_power, "W", YELLOW),
+            ("RAM used", &history.ram_gib, "GiB", GREEN),
+            ("CPU load", &history.cpu, "%", CYAN),
+        ];
+        let backend = TestBackend::new(90, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_trend_charts(frame, Rect::new(0, 0, 90, 24), &metrics, 3);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let content: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        for label in [
+            "Read tok/s",
+            "Decode/write tok/s",
+            "GPU load",
+            "GPU temperature",
+            "GPU power",
+            "RAM used",
+            "CPU load",
+        ] {
+            assert!(content.contains(label), "missing {label}");
+        }
     }
 
     #[test]
