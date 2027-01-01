@@ -53,9 +53,9 @@ used when LAN is enabled; `0.0.0.0` and `::` are rejected. With no filter, all l
 allowed. `KEYHOLE_LAN_AT` and `KEYHOLE_LAN_KEY` are also honored; an environment key enables LAN,
 while a filter or stored key alone does not.
 
-The Connection tab (key `6`) shows the local API URL, LAN state and addresses, API key, and
-authentication headers (`Authorization: Bearer KEY` or `x-api-key: KEY`). LAN access is not encrypted;
-use it only on a trusted network.
+The Connection tab (key `6`) shows the local API URL, LAN state and addresses, and API key.
+Local API access does not require authentication; LAN clients use `Authorization: Bearer KEY` or
+`x-api-key: KEY`. LAN access is not encrypted; use it only on a trusted network.
 
 ### Configuration
 

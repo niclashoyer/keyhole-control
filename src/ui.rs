@@ -878,10 +878,6 @@ fn draw_connection(frame: &mut Frame, area: Rect, info: &ConnectionInfo) {
                 .clone()
                 .unwrap_or_else(|| "not set".to_string()),
         ),
-        labeled(
-            "Authentication",
-            "Authorization: Bearer KEY or x-api-key: KEY".to_string(),
-        ),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -1408,7 +1404,9 @@ mod tests {
         assert!(content.contains("http://127.0.0.1:9090/v1"));
         assert!(content.contains("192.168.1.20"));
         assert!(content.contains("explicit-key-1234"));
-        assert!(content.contains("Authorization: Bearer KEY"));
+        assert!(!content.contains("Authentication:"));
+        assert!(!content.contains("Authorization: Bearer KEY"));
+        assert!(!content.contains("x-api-key: KEY"));
     }
 
     #[test]
