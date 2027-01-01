@@ -127,6 +127,7 @@ struct Config {
     port: Option<u16>,
     context: Option<u64>,
     faster_reading: Option<bool>,
+    park: Option<String>,
 }
 
 fn read_config(path: &Path) -> Result<toml::Table, String> {
@@ -181,6 +182,15 @@ fn load_config(path: &Path) -> Result<Config, String> {
             Some(value.as_bool().ok_or_else(|| {
                 format!("faster_reading in {} must be a boolean", path.display())
             })?);
+    }
+    if let Some(value) = table.get("park") {
+        let park = match value {
+            toml::Value::String(value) => Some(value.clone()),
+            toml::Value::Integer(value) => Some(value.to_string()),
+            _ => None,
+        }
+        .ok_or_else(|| format!("park in {} must be a string or integer", path.display()))?;
+        config.park = Some(park);
     }
 
     Ok(config)
@@ -316,7 +326,10 @@ impl LaunchOptions {
             .unwrap_or(true);
         let spare_gb = env::var("KEYHOLE_SPARE_GB").unwrap_or_else(|_| "0.6".to_string());
         let sampling = env::var("KEYHOLE_SAMPLING").unwrap_or_else(|_| "model".to_string());
-        let park = env::var("KEYHOLE_PARK").unwrap_or_else(|_| "2".to_string());
+        let park = env::var("KEYHOLE_PARK")
+            .ok()
+            .or_else(|| config.park.clone())
+            .unwrap_or_else(|| "2".to_string());
         Self {
             paths,
             context,
@@ -694,6 +707,16 @@ mod tests {
     }
 
     #[test]
+    fn park_reaches_engine_environment() {
+        let mut options = test_options();
+        options.park = "0".to_string();
+        let catalog = Catalog::bundled().unwrap();
+        let model = catalog.find_model("nemochonk-gsq-iq2xxs").unwrap();
+        let launch = planned_launch(model, &options);
+        assert_eq!(launch.env.get("KEYHOLE_PARK"), Some(&"0".to_string()));
+    }
+
+    #[test]
     fn lan_addresses_are_validated_and_deduplicated() {
         assert_eq!(
             parse_addresses("192.168.1.20, ::1,192.168.1.20").unwrap(),
@@ -740,7 +763,7 @@ mod tests {
         let path = directory.join("config.toml");
         fs::write(
             &path,
-            "port = 9090\ncontext = \"128k\"\nfaster_reading = false\nunknown = \"keep\"\n",
+            "port = 9090\ncontext = \"128k\"\nfaster_reading = false\npark = 3\nunknown = \"keep\"\n",
         )
         .unwrap();
 
@@ -748,6 +771,7 @@ mod tests {
         assert_eq!(config.port, Some(9090));
         assert_eq!(config.context, Some(131_072));
         assert_eq!(config.faster_reading, Some(false));
+        assert_eq!(config.park.as_deref(), Some("3"));
 
         save_lan_key(&path, "generated-key-1234").unwrap();
         let table = read_config(&path).unwrap();
@@ -777,11 +801,13 @@ mod tests {
             port: Some(9090),
             context: Some(131_072),
             faster_reading: Some(false),
+            park: Some("4".to_string()),
         };
         let options = LaunchOptions::from_env(test_paths(), &config);
         assert_eq!(options.port, 9090);
         assert_eq!(options.context, 131_072);
         assert!(!options.faster_reading);
+        assert_eq!(options.park, "4");
     }
 
     #[test]

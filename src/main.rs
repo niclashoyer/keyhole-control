@@ -1,3 +1,4 @@
+mod assets;
 mod catalog;
 mod cpu;
 mod disk;
@@ -85,6 +86,32 @@ fn parse_args() -> Result<Option<Config>> {
             keyhole_control::print_list(&models);
             Ok(None)
         }
+        "pull" => {
+            if args.len() != 2 {
+                bail!("usage: keyhole-control pull MODEL");
+            }
+            let paths = keyhole_control::Paths::resolve().map_err(|error| anyhow!(error))?;
+            paths.ensure().map_err(|error| anyhow!(error))?;
+            let models = catalog::Catalog::load(&paths.catalog).map_err(|error| anyhow!(error))?;
+            assets::pull_model(&paths, &models, &args[1])?;
+            Ok(None)
+        }
+        "engine" => {
+            if args.len() < 2 {
+                bail!("usage: keyhole-control engine list|download [VERSION]|update");
+            }
+            let paths = keyhole_control::Paths::resolve().map_err(|error| anyhow!(error))?;
+            paths.ensure().map_err(|error| anyhow!(error))?;
+            match args[1].as_str() {
+                "list" if args.len() == 2 => assets::engine_list(&paths)?,
+                "download" if args.len() <= 3 => {
+                    assets::engine_download(&paths, args.get(2).map(String::as_str))?
+                }
+                "update" if args.len() == 2 => assets::engine_update(&paths)?,
+                _ => bail!("usage: keyhole-control engine list|download [VERSION]|update"),
+            }
+            Ok(None)
+        }
         "serve" => {
             let mut poll_interval = DEFAULT_POLL_INTERVAL;
             let mut headless = false;
@@ -154,6 +181,10 @@ fn usage() -> &'static str {
      Commands:\n\
        serve MODEL          Start keyhole-engine and show the dashboard\n\
        list                 List models from models.toml\n\
+       pull MODEL           Download a model and its optional assets\n\
+       engine list          List recent Keyhole engine releases\n\
+       engine download VERSION  Download and install an engine release (latest if omitted)\n\
+       engine update        Install the latest Keyhole engine release\n\
      \n\
      Serve options:\n\
        --headless           Print engine logs instead of starting the TUI\n\
@@ -162,6 +193,7 @@ fn usage() -> &'static str {
        --no-faster-reading  Disable fast prompt reading\n\
        --ctx N|NK|NM|NG     Context size (default: 32768)\n\
        --ram-gb GB          Override automatic NemoChonk RAM fitting\n\
+       --park N             KEYHOLE_PARK value (default: 2; 0 disables parking)\n\
        --port PORT          Engine port (default: 8080)\n\
        --lan                Listen on all local addresses; reuse or generate a LAN key\n\
        --lan-filter ADDRS   LAN destination IPv4/IPv6 addresses, comma-separated\n\
@@ -170,11 +202,12 @@ fn usage() -> &'static str {
      \n\
      Data defaults to $XDG_DATA_HOME/keyhole-control or ~/.local/share/keyhole-control.\n\
      models.toml is created there on first use; KEYHOLE_CONTROL_MODELS_TOML overrides its path.\n\
-     config.toml stores optional port/context/fast-reading defaults and generated LAN keys.\n\
+     config.toml stores optional port/context/fast-reading/park defaults and generated LAN keys.\n\
      KEYHOLE_CONTROL_CONFIG overrides the config path; KEYHOLE_CONTROL_MODELS, KEYHOLE_CONTROL_ENGINE, KEYHOLE_CONTROL_WARM,\n\
      and KEYHOLE_ROOT override asset paths.\n\
      NemoChonk fitting uses detected RAM/VRAM; KEYHOLE_RAM_GB or --ram-gb overrides it.\n\
-     Model downloads and rig locking are not implemented yet.\n\
+     Model pulls use models.toml; engine downloads use verified Keyhole GitHub releases.\n\
+     Rig locking is not implemented yet.\n\
      \n\
      Controls: 1-6 select panes, Tab/Left/Right cycle tabs, q or Ctrl-C quits."
 }

@@ -22,6 +22,10 @@ cargo install --path .
 
 ```bash
 keyhole-control list
+keyhole-control pull nemochonk-gsq-iq2xxs
+keyhole-control engine list
+keyhole-control engine download v0.1.35
+keyhole-control engine update
 keyhole-control serve nemochonk-gsq-iq2xxs
 keyhole-control serve nemochonk-gsq-iq2xxs --headless
 keyhole-control serve nemochonk-gsq-iq3s --ctx 128k --port 9090
@@ -36,8 +40,17 @@ The model ids currently supported are the exact NemoChonk variants shown by `key
 prints engine logs to stderr instead of opening the TUI. `q` or Ctrl-C requests a stop through the
 engine's `KEYHOLE_STOP` file, with signal cleanup if the engine does not exit.
 
-The engine, model shards, and Nemo warm-up fixture must already exist. Model downloads, hardware
-fitting, and rig locking are not implemented yet; missing assets produce an explicit error.
+The engine, model shards, and Nemo warm-up fixture must be present before `serve`. Use
+`keyhole-control pull MODEL` to download the model shards and optional head/vision assets recorded in
+`models.toml`. Downloads use the pinned Hugging Face repository and revision, resume partial `.part`
+files, and verify SHA-256 before moving them into place.
+
+Use `keyhole-control engine list` to list recent Keyhole releases, `keyhole-control engine download
+[VERSION]` to install a release (the latest one if VERSION is omitted), and `keyhole-control engine
+update` to install the latest release. Engine downloads currently support Linux and Windows. They
+verify GitHub's SHA-256 digest and Keyhole's Ed25519 release signature before extracting only the
+engine executable and `engine/fixtures` files into the keyhole-control data directory. Hardware
+fitting is partial, and rig locking is not implemented yet; missing assets produce an explicit error.
 
 ### API and LAN connection
 
@@ -60,18 +73,20 @@ Local API access does not require authentication; LAN clients use `Authorization
 ### Configuration
 
 `config.toml` is stored next to `models.toml` in the keyhole-control data directory. Set `KEYHOLE_CONTROL_CONFIG` to
-use a different path. It supports an automatically maintained `lan_key` plus optional `port` and
-`context` defaults:
+use a different path. It supports an automatically maintained `lan_key` plus optional `port`, `context`,
+`faster_reading`, and `park` defaults:
 
 ```toml
 port = 9090
 context = "128k"
+park = 2
 ```
 
-`context` accepts either a byte count or a string with a `K`, `M`, or `G` suffix. Precedence is CLI
-options, then `KEYHOLE_PORT`/`KEYHOLE_CTX`, then config defaults, then built-in defaults. Other TOML
-keys are preserved when keyhole-control saves a generated LAN key. On Unix, the file is written with user-only
-permissions.
+`context` accepts either a byte count or a string with a `K`, `M`, or `G` suffix. `park` accepts an
+integer or string and is passed to the engine as `KEYHOLE_PARK` (`0` disables parking). For `port`,
+`context`, and `park`, precedence is CLI options, then `KEYHOLE_PORT`/`KEYHOLE_CTX`/`KEYHOLE_PARK`,
+then config defaults, then built-in defaults. Other TOML keys are preserved when keyhole-control saves
+a generated LAN key. On Unix, the file is written with user-only permissions.
 
 ## Asset paths
 
@@ -83,6 +98,8 @@ unset:
 ├── models/
 ├── bin/keyhole-engine
 ├── fixtures/nemo-warm-1200.bin
+├── engine.toml          # installed engine release metadata
+├── .downloads/          # resumable model/engine downloads
 ├── models.toml          # editable model metadata
 ├── config.toml          # defaults and persisted LAN key
 └── run/                 # per-process KEYHOLE_STOP files
@@ -91,7 +108,10 @@ unset:
 Set `KEYHOLE_CONTROL_DATA` to choose the data directory directly, or override individual paths with
 `KEYHOLE_CONTROL_MODELS`, `KEYHOLE_CONTROL_ENGINE`, and `KEYHOLE_CONTROL_WARM`. `KEYHOLE_CONTROL_ROOT` or `KEYHOLE_ROOT` can point at a
 Keyhole checkout; its `models`, `engine/target/release/keyhole-engine`, and
-`engine/fixtures/nemo-warm-1200.bin` are used as defaults.
+`engine/fixtures/nemo-warm-1200.bin` are used as defaults. Downloads install into the data directory;
+if you use one of the executable or warm-up overrides, check that it still points at the intended
+files after an engine update. `engine.toml` records the installed release version, executable name,
+archive SHA-256, and release URL.
 
 ### Model catalog
 
@@ -103,6 +123,7 @@ Each `[[models]]` entry defines `id`, `file_id`, `folder`, `repo`, `revision`, a
 `[[models.shards]]` entries with `name`, `size`, and `sha256`. A shard may also have an optional `at`
 repository directory. Optional inline `head` and `vision` entries describe extra GGUF files passed to
 the engine. Edit the copied file to add or change models without rebuilding keyhole-control; malformed TOML
-and invalid entries are reported as errors.
+and invalid entries are reported as errors. `pull MODEL` uses these entries directly; it does not query
+Keyhole for additional model metadata.
 
 Run `keyhole-control --help` for the complete command and control summary.

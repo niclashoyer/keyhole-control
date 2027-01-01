@@ -6,11 +6,11 @@ vendored into keyhole-control. The current TUI parses engine log lines, not Keyh
 JSON lifecycle stream.
 
 The current catalog supports the exact NemoChonk entries listed by `keyhole-control
-list`. Model downloading and rig locking are not implemented, and the Nemo
-fitting port covers only part of Keyhole's hardware cases. Re-check those
-boundaries before copying a new Keyhole release into keyhole-control.
+list`. Model pulls and verified engine release downloads are implemented, but the Nemo
+fitting port covers only part of Keyhole's hardware cases and rig locking is not implemented.
+Re-check those boundaries before copying a new Keyhole release into keyhole-control.
 
-Sources: `README.md`, `src/catalog.rs`, `src/keyhole_control.rs`, `src/fit.rs`, and
+Sources: `README.md`, `src/assets.rs`, `src/catalog.rs`, `src/keyhole_control.rs`, `src/fit.rs`, and
 `src/inference.rs`.
 
 ## Update checklist
@@ -30,7 +30,9 @@ Sources: `README.md`, `src/catalog.rs`, `src/keyhole_control.rs`, `src/fit.rs`, 
    defaults.
 5. **Check engine compatibility and assets.** Verify the executable, command
    flags, warm-up fixture, model shards, and stop-file protocol before a real
-   launch.
+   launch. After a Keyhole release, compare the release archive name, GitHub
+   SHA-256 digest, `.sig` asset, and public keys in `app/host/update-key.mjs`;
+   `engine download` refuses an unverified or incompatible release.
 6. **Review the fitting port separately.** Catalog `fit` values are inputs to
    keyhole-control's Rust calculation; they are not a complete port of Keyhole's
    hardware fitting or locking logic.
@@ -42,10 +44,11 @@ Sources: `README.md`, `src/catalog.rs`, `src/keyhole_control.rs`, `src/fit.rs`, 
 | Area | Keyhole sources | keyhole-control sources |
 | --- | --- | --- |
 | Catalog and download URLs | `app/models/catalog.mjs` (`MODELS`, `FILES`, `KNOWN`, `STARTS`, `url`, `where`) | `models.toml`, `src/catalog.rs` |
-| Model download behavior | `app/models/download.mjs` | `src/catalog.rs` (`download_url`; downloads are not implemented) |
+| Model download behavior | `app/models/download.mjs` | `src/assets.rs` (`pull_model`, `model_assets`, `download_file`); `src/catalog.rs` supplies pinned URLs and hashes |
 | Mode and launch planning | `app/engine/modes.mjs` (`plan`, `q35Vars`, `parkVars`, `served`) and `chat.sh` | `src/keyhole_control.rs`, `src/main.rs` |
 | NemoChonk fitting | `app/fit/nemochonk.mjs`, `app/fit/pc.mjs`, and the engine's `engine/src/nemo/ledger.rs`, `room.rs`, and `open.rs` | `src/fit.rs`, `models.toml` |
 | Engine flags and serving | `engine/src/cli/serve.rs`, `engine/src/cli/flags.rs` | `src/keyhole_control.rs` |
+| Engine release downloads | `app/host/update-install.mjs`, `app/host/update-key.mjs`, `app/release/` | `src/assets.rs` (`engine list`, `engine download`, `engine update`) |
 | Stop-file handling | `engine/src/gpu.rs`, `docs/setup.md` | `src/keyhole.rs` |
 | TUI log parsing | Engine log output | `src/inference.rs` |
 
@@ -144,6 +147,9 @@ keyhole-control currently sets these wrapper defaults:
 | `KEYHOLE_PARK` | `2` | Keyhole's exact-mode wrapper sets `2` where parking is allowed; the engine alone does not enable it. |
 | `KEYHOLE_READ16` | `1` | Keyhole's app/CLI faster-reading setting; the engine alone documents it as off. |
 
+Use `--park N` or the optional `park` key in `config.toml` to override the built-in value. The CLI takes
+precedence over `KEYHOLE_PARK`, which takes precedence over the config file.
+
 These are keyhole-control's choices, not universal engine defaults. Re-read
 `Keyhole/app/engine/modes.mjs`, `Keyhole/chat.sh`, and
 `Keyhole/docs/setup.md` after an update instead of assuming the engine kept
@@ -156,12 +162,12 @@ the same defaults.
   `bin/keyhole-engine` below its data directory. Verify that the selected
   executable exists and supports the flags keyhole-control passes.
 - `KEYHOLE_CONTROL_WARM`/`KEYHOLE_WARM` overrides the warm-up path. Check that the new
-  Keyhole release still provides a compatible Nemo fixture; keyhole-control does not
-  download or create it.
+  Keyhole release still provides a compatible Nemo fixture. `engine download` installs the
+  release's `engine/fixtures` files below the data directory; it does not generate a fixture.
 - `validate_launch` checks model shards and the warm-up file, and checks
   path-like engine executables, but it does not prove engine/model
-  compatibility. Model downloads are not implemented, so missing assets
-  produce an error rather than a fetch.
+  compatibility. Use `pull MODEL` and `engine download` for missing assets; `serve`
+  still reports an error instead of fetching them implicitly.
 - keyhole-control creates a per-process stop file below `run/` and passes its path as
   `KEYHOLE_STOP`. The engine monitors that file; keyhole-control also has signal
   cleanup if the process does not exit. If the engine changes this protocol,
@@ -186,6 +192,28 @@ engine interface would be a separate parser/integration task.
 
 Sources: `src/fit.rs`, `src/inference.rs`, `Keyhole/app/fit/nemochonk.mjs`,
 `Keyhole/app/fit/pc.mjs`, and `Keyhole/engine/src/nemo/`.
+
+## Downloads and release updates
+
+- `keyhole-control pull MODEL` reads the copied `models.toml`, downloads every main shard plus any
+  configured head/vision shard from its pinned Hugging Face URL, and verifies each file's SHA-256.
+  A failed or interrupted download leaves a `.part` file for a later resumed attempt; a hash mismatch
+  removes that partial file. Updating a model therefore requires updating both the bundled catalog
+  and the user's copied `models.toml` deliberately.
+- `keyhole-control engine list` shows the latest non-draft, non-prerelease GitHub releases (up to ten)
+  and marks the version recorded in `engine.toml`. `engine download [VERSION]` installs the requested
+  recent release (with or without a leading `v`), or the latest release when VERSION is omitted.
+  `engine update` requires existing
+  `engine.toml` metadata and installs the latest release.
+- Engine installation currently supports Linux and Windows. It requires a platform archive with a
+  GitHub SHA-256 digest and a separate `ARCHIVE.sig` asset. The signature is checked against the
+  Ed25519 public keys vendored from Keyhole's `app/host/update-key.mjs`; the archive is then staged
+  and only `bin/keyhole-engine[.exe]` and `engine/fixtures/*` are installed, with fixtures mapped to
+  the data directory's `fixtures/` directory. Other archive contents are ignored. If Keyhole changes
+  its release naming, signing text, keys, archive layout, or fixture
+  names, update `src/assets.rs` and its tests rather than bypassing verification.
+- Downloads use the data directory, not a Keyhole checkout. Custom `KEYHOLE_CONTROL_ENGINE` and
+  `KEYHOLE_CONTROL_WARM` overrides are not rewritten by an engine update; review them after updating.
 
 ## Validation after an update
 
