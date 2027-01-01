@@ -33,6 +33,7 @@ const LOGO_TAIL: Color = Color::Rgb(255, 200, 150);
 const LOGO_TAIL_FADE: Color = Color::Rgb(255, 150, 90);
 const MAX_DASHBOARD_WIDTH: u16 = 140;
 const MAX_DASHBOARD_HEIGHT: u16 = 30;
+const LONG_REQUEST_DURATION_S: f64 = 5.0;
 const KEYHOLE_LOGO: [&str; 6] = [
     r#"   .---------.   _  __           _           _      "#,
     r#"  /   .-.     | | |/ /___  _   _| |__   ___ | | ___ "#,
@@ -102,6 +103,14 @@ fn colored_style(color: Color) -> Style {
 
 fn emphasized_style(color: Color) -> Style {
     colored_style(color).add_modifier(Modifier::BOLD)
+}
+
+fn request_duration_style(duration: Option<f64>, color: Color) -> Style {
+    if duration.is_some_and(|seconds| seconds >= LONG_REQUEST_DURATION_S) {
+        colored_style(color)
+    } else {
+        muted_style()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1012,17 +1021,9 @@ fn draw_requests(frame: &mut Frame, area: Rect, requests: &[RequestRecord]) {
                 .unwrap_or_else(|| "n/a".into())
         };
         let read_duration = format_duration(request.read_duration_s);
-        let read_duration_style = if request.read_duration_s.is_some() {
-            colored_style(YELLOW)
-        } else {
-            muted_style()
-        };
+        let read_duration_style = request_duration_style(request.read_duration_s, YELLOW);
         let write_duration = format_duration(request.write_duration_s);
-        let write_duration_style = if request.write_duration_s.is_some() {
-            colored_style(CYAN)
-        } else {
-            muted_style()
-        };
+        let write_duration_style = request_duration_style(request.write_duration_s, CYAN);
         let rate = request
             .tok_per_sec
             .map(|value| format!("{value:.1}"))
@@ -2061,9 +2062,20 @@ mod tests {
         assert_style("12:34:56", muted_style());
         assert_style("chatcmpl-1", emphasized_style(CYAN));
         assert_style("20.0%", colored_style(YELLOW));
-        assert_style("0.5s", colored_style(YELLOW));
-        assert_style("1.5s", colored_style(CYAN));
+        assert_style("0.5s", muted_style());
+        assert_style("1.5s", muted_style());
         assert_style("40.0", emphasized_style(GREEN));
+    }
+
+    #[test]
+    fn request_duration_styles_follow_the_threshold() {
+        assert_eq!(request_duration_style(Some(4.9), YELLOW), muted_style());
+        assert_eq!(
+            request_duration_style(Some(5.0), YELLOW),
+            colored_style(YELLOW)
+        );
+        assert_eq!(request_duration_style(Some(6.0), CYAN), colored_style(CYAN));
+        assert_eq!(request_duration_style(None, CYAN), muted_style());
     }
 
     #[test]
